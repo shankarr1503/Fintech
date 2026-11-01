@@ -1,0 +1,172 @@
+[
+  {
+    "name": "@expo/vector-icons",
+    "version": "15.0.3",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-native-async-storage/async-storage",
+    "version": "2.2.0",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-native-community/netinfo",
+    "version": "11.4.1",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-navigation/bottom-tabs",
+    "version": "7.20.0",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-navigation/elements",
+    "version": "2.9.44",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-navigation/native",
+    "version": "7.5.0",
+    "license": "MIT"
+  },
+  {
+    "name": "@react-navigation/native-stack",
+    "version": "7.20.0",
+    "license": "MIT"
+  },
+  {
+    "name": "axios",
+    "version": "1.13.2",
+    "license": "MIT"
+  },
+  {
+    "name": "expo",
+    "version": "54.0.37",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-blur",
+    "version": "15.0.8",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-camera",
+    "version": "17.0.10",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-constants",
+    "version": "18.0.14",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-device",
+    "version": "8.0.10",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-font",
+    "version": "14.0.12",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-haptics",
+    "version": "15.0.8",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-linear-gradient",
+    "version": "15.0.8",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-linking",
+    "version": "8.0.12",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-local-authentication",
+    "version": "17.0.9",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-notifications",
+    "version": "0.32.17",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-router",
+    "version": "6.0.24",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-secure-store",
+    "version": "15.0.8",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-splash-screen",
+    "version": "31.0.13",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-status-bar",
+    "version": "3.0.9",
+    "license": "MIT"
+  },
+  {
+    "name": "expo-system-ui",
+    "version": "6.0.9",
+    "license": "MIT"
+  },
+  {
+    "name": "react",
+    "version": "19.1.0",
+    "license": "MIT"
+  },
+  {
+    "name": "react-dom",
+    "version": "19.1.0",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native",
+    "version": "0.81.5",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-gesture-handler",
+    "version": "2.28.0",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-reanimated",
+    "version": "4.1.7",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-safe-area-context",
+    "version": "5.6.2",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-screens",
+    "version": "4.16.0",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-svg",
+    "version": "15.12.1",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-web",
+    "version": "0.21.3",
+    "license": "MIT"
+  },
+  {
+    "name": "react-native-worklets",
+    "version": "0.5.1",
+    "license": "MIT"
+  }
+]

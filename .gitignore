@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Expo / Metro
+.expo/
+.metro-cache/
+dist/
+web-build/
+expo-env.d.ts
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*token.json*
+*credentials.json*
+
+# Logs & OS
+*.log
+.DS_Store
+.idea/
+.vscode/
+.claude/worktrees/

@@ -1,0 +1,227 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Animated, Easing, Share, StyleSheet, Text, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { Feather } from '@expo/vector-icons';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { getReceipt, Receipt } from '../../src/services/receipt';
+import { getPaymentStatus, paymentByKey } from '../../src/services/api';
+import { VoxelCoin } from '../../src/ui/three/Voxel';
+import { Amount, Button, Divider, Label, NATIVE, Small, useStatusBar } from '../../src/ui/kit';
+import { C, F, GUTTER, R, STATUS_BG, themed } from '../../src/ui/theme';
+
+// Each state gets its own colour, icon and plain-language explanation.
+const STATE = {
+  // Muted green, slate, ochre and brick; each state also has its own icon and title,
+  // so nothing depends on colour alone.
+  success: { bg: STATUS_BG.success, icon: 'check', title: 'Paid' },
+  pending: { bg: STATUS_BG.pending, icon: 'clock', title: 'Waiting for the bank' },
+  on_hold: { bg: STATUS_BG.on_hold, icon: 'pause', title: 'On hold' },
+  failed: { bg: STATUS_BG.failed, icon: 'x', title: 'Payment failed' },
+  unknown: { bg: STATUS_BG.unknown, icon: 'help-circle', title: 'Checking your payment' },
+} as const;
+
+const EXPLAIN: Record<string, string> = {
+  pending: "Your bank hasn't confirmed yet. Most payments complete within a minute. We'll notify you either way; please don't pay again.",
+  unknown: "The connection dropped before CoinQuest replied, so we're checking whether this payment went through. Please don't pay again until we know.",
+  on_hold: 'Held for a routine security check. No money has moved. We will update you within 24 hours.',
+  failed: "If your bank shows a debit, it reverses it automatically by the next working day. See the Refund Policy if it doesn’t.",
+};
+const STILL_PENDING = "Your bank still hasn't confirmed. In rare cases this takes a few hours. We'll notify you when it settles, and Activity shows the latest status. Please don't pay again.";
+const STILL_UNKNOWN = "We still can't confirm this payment. Check Activity before you pay again, so you don't pay twice.";
+const NEVER_RECEIVED = 'This payment never reached CoinQuest, so no money left your account';
+
+// The server reconciles payments stuck in pending after 2 minutes (RECONCILE_AFTER), so poll past that,
+// backing off from 2s to 15s between checks.
+const POLL_FOR_MS = 5 * 60_000;
+const POLL_FIRST_MS = 2000;
+const POLL_MAX_MS = 15_000;
+
+export default function PaymentSuccess() {
+  const router = useRouter();
+  const [r, setR] = useState<Receipt | null>(getReceipt());
+  const pop = useRef(new Animated.Value(0)).current;
+  const rise = useRef(new Animated.Value(0)).current;
+  useStatusBar('light');
+
+  useEffect(() => {
+    if (!r) {
+      router.replace('/(tabs)');
+      return;
+    }
+    Animated.sequence([
+      Animated.spring(pop, { toValue: 1, friction: 5, tension: 90, useNativeDriver: NATIVE }),
+      Animated.timing(rise, { toValue: 1, duration: 380, easing: Easing.out(Easing.cubic), useNativeDriver: NATIVE }),
+    ]).start();
+  }, [r, router, pop, rise]);
+
+  // Pending or unknown: keep asking for the final answer, one request at a time. Late answers after
+  // unmount or after a final state are ignored.
+  const first = useRef(r).current;
+  const [stillPending, setStillPending] = useState(false);
+  useEffect(() => {
+    if (!first || (first.status !== 'pending' && first.status !== 'unknown') || (!first.txnId && !first.key)) return;
+    const key = first.key;
+    let txnId = first.txnId;
+    let notFound = false;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = POLL_FIRST_MS;
+    const started = Date.now();
+    const tick = async () => {
+      try {
+        // No transaction id yet (the server was still processing, or we don't know if it got the
+        // payment): find it by the idempotency key.
+        const latest = txnId ? await getPaymentStatus(txnId) : await paymentByKey(key!);
+        if (cancelled) return;
+        notFound = false;
+        // The server has it, so it's no longer unknown, only waiting.
+        if (latest.status === 'processing' || latest.status === 'pending') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'pending' } : cur));
+        if (!txnId && latest.transaction_id) {
+          txnId = latest.transaction_id as string;
+          setR((cur) => cur && { ...cur, txnId: latest.transaction_id, ref: latest.rail_ref || latest.transaction_id });
+        }
+        if (latest.status !== 'pending' && latest.status !== 'processing') {
+          cancelled = true;
+          setR(
+            (cur) =>
+              cur && { ...cur, status: latest.status, reason: latest.reason, coins: latest.coins_earned ?? cur.coins, reward: latest.reward ?? cur.reward, ref: latest.rail_ref || cur.ref },
+          );
+          return;
+        }
+      } catch (e: any) {
+        // offline, server busy, or the payment hasn't reached the server (yet): try again on the next tick
+        if (cancelled) return;
+        notFound = !txnId && e?.response?.status === 404;
+      }
+      if (Date.now() - started >= POLL_FOR_MS) {
+        // Minutes later the server still has no record of the key: the request never arrived.
+        if (notFound && first.status === 'unknown') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
+        else setStillPending(true);
+        return;
+      }
+      delay = Math.min(delay * 1.5, POLL_MAX_MS);
+      timer = setTimeout(tick, delay);
+    };
+    timer = setTimeout(tick, delay);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [first]);
+
+  if (!r) return null;
+  const state = STATE[r.status] ?? STATE.success;
+  const ok = r.status === 'success';
+  const when = new Date(r.at);
+  const reward = r.reward;
+  const quests = reward?.quests_completed ?? [];
+  const badges = reward?.new_achievements ?? [];
+  const totalCoins = r.coins + (reward?.coins_earned ?? 0);
+
+  const share = () =>
+    Share.share({
+      message: `${state.title}: ₹${r.amount.toLocaleString('en-IN')} to ${r.name} (${r.upi}) on ${when.toLocaleString('en-IN')}. Ref ${r.ref}.`,
+    }).catch(() => {});
+
+  const rest = { opacity: rise, transform: [{ translateY: rise.interpolate({ inputRange: [0, 1], outputRange: [16, 0] }) }] };
+
+  return (
+    <View style={[styles.root, { backgroundColor: state.bg }]} testID={`receipt-${r.status}`}>
+      <SafeAreaView style={{ flex: 1 }}>
+        <View style={styles.top}>
+          <Animated.View style={[styles.check, { transform: [{ scale: pop }] }]}>
+            <Feather name={state.icon} size={40} color={state.bg} />
+          </Animated.View>
+          <Text style={styles.paid} accessibilityRole="header">
+            {state.title}
+          </Text>
+          <Amount value={r.amount} display size={60} color="#FFFFFF" testID="paid-amount" />
+          <Text style={styles.to}>to {r.name}</Text>
+          <Text style={styles.meta}>
+            {when.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}, {when.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}
+          </Text>
+          {!ok && (
+            <Text style={styles.explain} accessibilityLiveRegion="polite">
+              {r.reason && r.status === 'failed' ? `${r.reason}. ` : ''}
+              {stillPending && r.status === 'pending' ? STILL_PENDING : stillPending && r.status === 'unknown' ? STILL_UNKNOWN : EXPLAIN[r.status]}
+            </Text>
+          )}
+        </View>
+
+        <Animated.View style={[styles.sheet, rest]}>
+          {ok && (totalCoins > 0 || quests.length || badges.length) ? (
+            <>
+              <View style={styles.rewardRow}>
+                <VoxelCoin size={44} spin={0} flipIn accessibilityLabel="Coins earned" />
+                <View style={{ marginLeft: 12, flex: 1 }}>
+                  <Text style={styles.rewardTitle}>
+                    +{totalCoins} coins{reward?.xp_earned ? `  ·  +${reward.xp_earned} XP` : ''}
+                  </Text>
+                  {[...quests.map((q) => `Quest done: ${q.title}`), ...badges.map((b) => `New badge: ${b.name}`)].map((t) => (
+                    <Small key={t} style={{ marginTop: 2 }}>
+                      {t}
+                    </Small>
+                  ))}
+                  {reward?.leveled_up ? <Small color={C.goldDeep}>You reached level {reward.level}</Small> : null}
+                </View>
+              </View>
+              <Divider />
+            </>
+          ) : null}
+          <View style={styles.detail}>
+            <Label>To</Label>
+            <Text style={styles.detailVal} numberOfLines={1}>{r.upi}</Text>
+          </View>
+          {r.from ? (
+            <View style={styles.detail}>
+              <Label>From</Label>
+              <Text style={styles.detailVal}>{r.from}</Text>
+            </View>
+          ) : null}
+          {r.note ? (
+            <View style={styles.detail}>
+              <Label>Note</Label>
+              <Text style={styles.detailVal}>{r.note}</Text>
+            </View>
+          ) : null}
+          <View style={styles.detail}>
+            <Label>{r.status === 'success' ? 'UPI ref' : 'Reference'}</Label>
+            <Text style={styles.detailVal} selectable>
+              {r.ref}
+            </Text>
+          </View>
+
+          <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
+            {r.status === 'failed' ? (
+              <Button
+                label="Try again"
+                kind="secondary"
+                icon="rotate-ccw"
+                style={{ flex: 1 }}
+                onPress={() => router.replace({ pathname: '/pay/amount', params: { to: r.upi, name: r.name } })}
+              />
+            ) : (
+              <Button label="Share" kind="secondary" icon="share" style={{ flex: 1 }} onPress={share} />
+            )}
+            <Button label="Done" style={{ flex: 1 }} onPress={() => router.replace('/(tabs)')} testID="done-btn" />
+          </View>
+        </Animated.View>
+      </SafeAreaView>
+    </View>
+  );
+}
+
+const styles = themed(() => StyleSheet.create({
+  root: { flex: 1 },
+  top: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: GUTTER },
+  check: { width: 84, height: 84, borderRadius: 20, backgroundColor: '#F2F0EA', alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
+  paid: { fontFamily: F.medium, fontSize: 15, color: '#E3E8DE', letterSpacing: 1.2, textTransform: 'uppercase' },
+  to: { fontFamily: F.semibold, fontSize: 18, color: '#F2F0EA', marginTop: 4 },
+  explain: { fontFamily: F.regular, fontSize: 14, lineHeight: 21, color: '#F2F0EA', opacity: 0.9, textAlign: 'center', marginTop: 14, maxWidth: 320 },
+  meta: { fontFamily: F.regular, fontSize: 14, color: '#E3E8DE', marginTop: 6 },
+  sheet: { backgroundColor: C.paper, marginHorizontal: 12, marginBottom: 12, borderRadius: R.lg, padding: 20 },
+  rewardRow: { flexDirection: 'row', alignItems: 'center', paddingBottom: 14 },
+  rewardTitle: { fontFamily: F.semibold, fontSize: 16, color: C.ink, fontVariant: ['tabular-nums'] },
+  detail: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingTop: 12, gap: 16 },
+  detailVal: { fontFamily: F.medium, fontSize: 14, color: C.ink, flexShrink: 1, textAlign: 'right' },
+}));
