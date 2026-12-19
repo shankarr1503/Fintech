@@ -30,6 +30,10 @@ const EXPLAIN: Record<string, string> = {
 const STILL_PENDING = "Your bank still hasn't confirmed. In rare cases this takes a few hours. We'll notify you when it settles, and Activity shows the latest status. Please don't pay again.";
 const STILL_UNKNOWN = "We still can't confirm this payment. Check Activity before you pay again, so you don't pay twice.";
 const NEVER_RECEIVED = 'This payment never reached CoinQuest, so no money left your account';
+// The server had the payment's key and then let go of it. It only does that for a request it refused or
+// that failed with nothing sent (idempotency_abort in backend/app/services/payments.py): for example
+// another payment of theirs was in progress. So there is no payment to wait for.
+const NOT_SENT = 'This payment was not sent, so no money left your account. You can try again';
 
 // The server reconciles payments stuck in pending after 2 minutes (RECONCILE_AFTER), so poll past that,
 // backing off from 2s to 15s between checks.
@@ -89,6 +93,9 @@ export default function PaymentSuccess() {
     if (!watch || (watch.status !== 'pending' && watch.status !== 'unknown') || (!watch.txnId && !watch.key)) return;
     const key = watch.key;
     let txnId = watch.txnId;
+    // Has the server had this payment's key? A receipt that starts as pending was told so by the server
+    // (it answered "processing" for the key); one that starts as unknown learns it from an answer below.
+    let received = watch.status === 'pending';
     let notFound = false;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -100,6 +107,7 @@ export default function PaymentSuccess() {
         // payment): find it by the idempotency key.
         const latest = txnId ? await getPaymentStatus(txnId) : await paymentByKey(key!);
         if (cancelled) return;
+        received = true;
         notFound = false;
         // The server has it, so it's no longer unknown, only waiting.
         if (latest.status === 'processing' || latest.status === 'pending') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'pending' } : cur));
@@ -119,10 +127,19 @@ export default function PaymentSuccess() {
         // offline, server busy, or the payment hasn't reached the server (yet): try again on the next tick
         if (cancelled) return;
         notFound = !txnId && e?.response?.status === 404;
+        if (notFound && received) {
+          // The key was there and is gone: the request was refused or failed after the server took it,
+          // e.g. it gave up waiting behind another payment. Waiting on would end in "still pending,
+          // don't pay again" for a payment that doesn't exist, so say now that it wasn't sent.
+          cancelled = true;
+          setR((cur) => cur && (cur.status === 'pending' ? { ...cur, status: 'failed', reason: NOT_SENT } : cur));
+          return;
+        }
       }
       if (Date.now() - started >= POLL_FOR_MS) {
-        // Minutes later the server still has no record of the key: the request never arrived.
-        if (notFound && watch.status === 'unknown') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
+        // Minutes later the server still has no record of the key (it never had one, or the branch above
+        // would have ended this): the request never arrived.
+        if (notFound) setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
         else setStillPending(true);
         return;
       }

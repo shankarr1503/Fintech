@@ -305,9 +305,8 @@ def test_payments_run_one_at_a_time_per_user(client, monkeypatch):
     run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
     key = uuid.uuid4().hex
     busy = pay(client, uid, h, 130, key=key)
-    assert busy.status_code == 409 and "still being processed" in busy.json()["detail"]
-    # Refused, not started: the app must not take this for "this payment is in progress" and wait for it.
-    assert busy.json()["detail"] == "Another payment is still being processed. Please wait a moment."
+    # Refused, not started: the app must not take this for "this payment is still being processed" and wait for it.
+    assert busy.status_code == 409 and busy.json()["detail"] == "Another payment is in progress. Please wait a moment and try again."
     assert payments.IN_PROGRESS not in busy.json()["detail"]
     assert client.get(f"/api/upi/idempotency/{key}", headers=h).status_code == 404
     assert run(db.upi_transactions.count_documents({"user_id": uid})) == 0
@@ -330,6 +329,63 @@ def test_retry_while_the_first_request_is_running_is_told_to_wait(client):
     # The refusal leaves the running request's key and payment alone.
     assert run(db.idempotency.count_documents({"user_id": uid, "key": key})) == 1
     assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+
+
+def test_busy_lock_refusal_cannot_be_read_as_this_payment_still_running(client, monkeypatch):
+    """The app shows a pending receipt for one of these 409s and "nothing was sent" for the other."""
+    uid, h = new_user(client)
+    monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 0.3)
+    # The same key is still running: the payment exists, and the app waits for it.
+    key = uuid.uuid4().hex
+    assert pay(client, uid, h, 140, key=key).status_code == 200
+    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$set": {"state": "processing"}}))
+    running = pay(client, uid, h, 140, key=key).json()["detail"]
+    # Another payment holds the lock: nothing exists for this key, so there is nothing to wait for.
+    run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
+    other = uuid.uuid4().hex
+    locked = pay(client, uid, h, 145, to="meera@okhdfc", key=other)
+    assert locked.status_code == 409
+    assert client.get(f"/api/upi/idempotency/{other}", headers=h).status_code == 404
+    # Both pinned word for word, because pay/amount.tsx matches them.
+    assert running == payments.IN_PROGRESS == "This payment is still being processed"
+    assert locked.json()["detail"] == payments.LOCK_BUSY == "Another payment is in progress. Please wait a moment and try again."
+    # The app takes the lock refusal by its opening words, and waits only on the other sentence as a whole.
+    assert locked.json()["detail"].startswith("Another payment is ")
+    # Neither the sentence the app waits on, nor the phrase older app builds matched for it.
+    assert payments.IN_PROGRESS not in locked.json()["detail"]
+    assert "still being processed" not in locked.json()["detail"]
+
+
+def test_key_seen_as_processing_then_gone_means_nothing_was_sent(client, monkeypatch):
+    """A request waiting behind another payment already answers "processing" by key. If the app's connection
+    drops then, that is all it sees; when the server gives up on the lock the key is released. The receipt
+    reads "processing, then 404" as "not sent" (pay/success.tsx), so no payment may be left behind."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    uid, h = new_user(client)
+    monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 1.5)
+    run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
+    key = uuid.uuid4().hex
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(pay, client, uid, h, 150, key=key)
+        seen = []
+        while not waiting.done():
+            seen.append(client.get(f"/api/upi/idempotency/{key}", headers=h))
+            if seen[-1].status_code == 200:
+                break
+            time.sleep(0.02)
+        refused = waiting.result()
+    assert seen[-1].status_code == 200 and seen[-1].json() == {"status": "processing"}
+    assert refused.status_code == 409 and refused.json()["detail"] == payments.LOCK_BUSY
+    gone = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    assert gone.status_code == 404 and gone.json()["detail"] == "No payment was received with this key"
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 0
+    # The same holds for a request that is refused once it has the lock: the key is gone, nothing is pending.
+    run(db.payment_locks.delete_many({"user_id": uid}))
+    key = uuid.uuid4().hex
+    assert pay(client, uid, h, 150, to=f"user{uid[:4]}@coinquest", key=key).status_code == 400
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).status_code == 404
+    assert run(db.upi_transactions.count_documents({"user_id": uid, "status": {"$in": ["pending", "success", "on_hold"]}})) == 0
 
 
 def test_unexpected_error_does_not_strand_the_idempotency_key(client, monkeypatch):

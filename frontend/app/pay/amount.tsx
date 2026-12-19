@@ -17,6 +17,14 @@ import { C, F, GUTTER, R, themed } from '../../src/ui/theme';
 // Must match STEP_UP_AMOUNT on the server: at or above this, the PIN is asked for.
 const STEP_UP_AMOUNT = 2000;
 
+// The server's two "busy" refusals (IN_PROGRESS and LOCK_BUSY in backend/app/services/payments.py, pinned
+// by its tests). They mean opposite things for this payment, so neither is matched by a shared phrase.
+// The same key is already running: the whole sentence, nothing looser.
+const SAME_PAYMENT_RUNNING = 'This payment is still being processed';
+// A different payment holds the user's lock. The opening words, so a server still on the older
+// "Another payment is still being processed" wording is read the same way.
+const OTHER_PAYMENT_RUNNING = 'Another payment is ';
+
 const newKey = () => `pay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'];
 
@@ -167,7 +175,9 @@ export default function AmountScreen() {
           // Still unknown (unreachable, or not seen yet while the original request may be on its way):
           // the receipt keeps checking by idempotency key and tells them not to pay again.
           if (!known) finish({ status: 'unknown', amount: value, transaction_id: '' }, key);
-          // Received but not finished yet: the receipt looks the transaction up by idempotency key.
+          // Received but not finished yet: the receipt looks the transaction up by idempotency key. The
+          // server may still refuse it (it reserves the key before it waits behind another payment of
+          // theirs) and release the key; the receipt then says it wasn't sent instead of waiting on.
           else if (known.status === 'processing') finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' }, key);
           else finish(known, key);
         } else if (status === 428) {
@@ -178,14 +188,14 @@ export default function AmountScreen() {
           // Only the 5-minute PIN confirmation lapsed; nothing was sent.
           setPinError('Your PIN confirmation expired. Confirm your PIN again.');
           setAskPin(true);
-        } else if (status === 409 && detail.includes('This payment is still being processed')) {
+        } else if (status === 409 && detail === SAME_PAYMENT_RUNNING) {
           // An earlier try with this key reached the server and is still running: wait for it, don't pay again.
-          // The whole sentence, because "Another payment is still being processed" is a different refusal.
           finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' }, key);
-        } else if (status === 409 && detail.includes('Another payment is still being processed')) {
+        } else if (status === 409 && detail.startsWith(OTHER_PAYMENT_RUNNING)) {
           // A different payment of theirs holds the server's one-at-a-time lock. Nothing was created for
-          // this key, so there is nothing to wait for: say it wasn't sent, without speaking for the other one.
-          Alert.alert('Payment not sent', `${detail}\n\nThis payment was not sent. Try again once the other one has finished.`);
+          // this key, so there is no receipt and nothing to wait for: say this one wasn't sent, without
+          // speaking for the other one. The key is kept: the server released it, so swiping again is safe.
+          Alert.alert('Payment not sent', `${detail}\n\nNothing was sent for this payment.`);
         } else if (status === 409 && detail.includes('already used for a different payment')) {
           // The key belongs to an attempt with other details, and nothing was sent for this one: retry once
           // with a new key. That attempt is its own pay() call, so it carries the new key through to its receipt.

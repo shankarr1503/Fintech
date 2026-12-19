@@ -119,6 +119,11 @@ HOLD_REJECTED = "Stopped after a security check. No money has moved"
 
 LOCK_TTL = timedelta(seconds=60)  # longer than any rail call; a crashed worker's lock expires
 LOCK_WAIT_SECONDS = 5.0
+# Gave up waiting for the lock: nothing was created for this request and its key is released. The app
+# matches the opening words (pay/amount.tsx) and says nothing was sent. It must never read like IN_PROGRESS
+# below, which makes the app wait for a payment: keep "still being processed" out of it, since app builds
+# that matched only that phrase would show a pending receipt for a payment that does not exist.
+LOCK_BUSY = "Another payment is in progress. Please wait a moment and try again."
 
 
 @asynccontextmanager
@@ -138,10 +143,7 @@ async def user_lock(user_id: str) -> AsyncIterator[None]:
             # Take over a lock whose holder died (the TTL monitor only sweeps once a minute).
             await db.payment_locks.delete_one({"user_id": user_id, "expires_at": {"$lt": now}})
             if time.monotonic() > deadline:
-                # Nothing was created for this request and its key is released. The app tells this apart
-                # from IN_PROGRESS below by wording (pay/amount.tsx matches the first sentence of each), so
-                # keep that sentence out of this message.
-                raise HTTPException(status_code=409, detail="Another payment is still being processed. Please wait a moment.")
+                raise HTTPException(status_code=409, detail=LOCK_BUSY)
             await asyncio.sleep(0.1)
     try:
         yield
@@ -151,8 +153,9 @@ async def user_lock(user_id: str) -> AsyncIterator[None]:
 
 # ---------------------------------------------------------------- idempotency
 
-# An earlier request with the same key is still running. The app matches this sentence (pay/amount.tsx)
-# and then waits for that payment by key instead of paying again, so no other refusal may contain it.
+# An earlier request with the same key is still running. The app matches this exact sentence
+# (pay/amount.tsx) and then waits for that payment by key instead of paying again, so no other refusal
+# may contain it or its "still being processed".
 IN_PROGRESS = "This payment is still being processed"
 
 
@@ -207,7 +210,11 @@ async def idempotency_crashed(user_id: str, key: Optional[str]):
 
 
 async def idempotency_abort(user_id: str, key: Optional[str]):
-    """Release the key so the client can retry, e.g. after the rail was down."""
+    """Release the key so the client can retry, e.g. after the rail was down.
+
+    Only for a request that left no payment pending or paid. The app's receipt relies on that: a key that
+    answered "processing" (it is reserved before the wait for the user's lock) and then 404 is shown as
+    "not sent, no money left your account" (pay/success.tsx)."""
     if key:
         await db.idempotency.delete_one({"user_id": user_id, "key": key, "state": "processing"})
 
