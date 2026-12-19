@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useAuth } from '../../src/context/AuthContext';
 import { useGame } from '../../src/game/GameContext';
+import { useOnReturn } from '../../src/game/useData';
+import { getKycStatus } from '../../src/services/api';
 import { Alert } from '../../src/ui/dialog';
 import { Avatar, Card, Divider, Heading, IconMark, IconName, Row, Screen, Section, Small } from '../../src/ui/kit';
 import { C, themed } from '../../src/ui/theme';
@@ -47,8 +49,25 @@ const KYC_SUB: Record<string, string> = {
 
 export default function MeTab() {
   const router = useRouter();
-  const { user, logout } = useAuth();
+  const { user, logout, updateUser } = useAuth();
   const { profile } = useGame();
+
+  // The session's copy of the KYC status dates from sign-in. Our team may have decided a review
+  // since (the user is notified), so ask again whenever this tab is shown.
+  const userId = user?.id;
+  useOnReturn(
+    useCallback(
+      (onScreen) => {
+        if (!userId) return;
+        getKycStatus(userId)
+          .then((kyc) => {
+            if (onScreen() && kyc?.status) updateUser({ kyc_status: kyc.status });
+          })
+          .catch(() => {}); // offline: keep showing what we have
+      },
+      [userId, updateUser],
+    ),
+  );
 
   const signOut = () =>
     Alert.alert('Log out?', "You'll need an OTP to sign back in.", [

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { errorMessage, getKycStatus, submitKyc } from '../src/services/api';
@@ -22,6 +22,14 @@ export default function Kyc() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { data, loading, reload, userId, error: loadError } = useUserData((id) => getKycStatus(id));
+
+  // Our team decides a review while the app isn't looking, so the status kept with the session
+  // (shown on the Me tab) can be out of date. Bring it in line each time the server answers. Only
+  // then: `data` is older than the session copy between a submit and the reload that follows it,
+  // and must not be written back over what the submit has just stored.
+  useEffect(() => {
+    if (data?.status) updateUser({ kyc_status: data.status });
+  }, [data, updateUser]);
 
   if (loading || !data)
     return (
@@ -98,6 +106,14 @@ export default function Kyc() {
         </Card>
       ) : (
         <Section title="Your details">
+          {/* Why they are back at the form: the provider's answer, or our team's after a review. A
+              fresh submit error says the same thing next to the button. */}
+          {data.status === 'failed' && data.reason && !error ? (
+            <Card style={{ marginBottom: 12, backgroundColor: C.amberSoft, borderColor: 'transparent' }} testID="kyc-failed-reason">
+              <Strong>Your last check wasn&apos;t completed</Strong>
+              <Body style={{ marginTop: 4, fontSize: 14 }}>{data.reason}</Body>
+            </Card>
+          ) : null}
           <Card>
             <Field label="PAN" placeholder="ABCPE1234F" value={pan} onChangeText={(t) => setPan(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10))} autoCapitalize="characters" error={pan.length === 10 && !PAN_RE.test(pan) ? 'Check your PAN: 5 letters, 4 digits, 1 letter' : undefined} testID="kyc-pan" />
             <Field label="Name as on PAN" placeholder="Asha Rao" value={name} onChangeText={setName} autoCapitalize="words" testID="kyc-name" />

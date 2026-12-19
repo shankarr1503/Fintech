@@ -76,6 +76,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const updateUser = useCallback((updates: Partial<User>) => {
     setUser((current) => {
       if (!current) return current;
+      // Screens re-send what the server last told them (e.g. KYC status); only a change is worth a write.
+      if ((Object.keys(updates) as (keyof User)[]).every((k) => current[k] === updates[k])) return current;
       const updated = { ...current, ...updates };
       AsyncStorage.setItem(USER_KEY, JSON.stringify(updated));
       return updated;

@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 from ..auth import current_user
 from ..db import db
-from ..services import audit, crypto, kyc, notify
+from ..services import audit, crypto, kyc
 
 router = APIRouter(prefix="/kyc", tags=["kyc"])
 
@@ -47,10 +47,10 @@ async def submit_kyc(body: KycSubmit, request: Request):
     if kyc.age_on(body.dob) < 18:
         raise HTTPException(status_code=400, detail="You must be 18 or older to complete KYC")
     user = await db.users.find_one({"id": uid})
-    status = user.get("kyc", {}).get("status")
-    if status == "verified":
+    prior = user.get("kyc", {})
+    if prior.get("status") == "verified":
         raise HTTPException(status_code=409, detail="Your KYC is already complete")
-    if status == "review":
+    if prior.get("status") == "review":
         # A screening match is decided by our compliance team; resubmitting with a tweaked name
         # must not turn it into "verified" while the alert is still open.
         raise HTTPException(status_code=409, detail="Your identity check is with our team. We'll update you within 2 working days.")
@@ -59,9 +59,16 @@ async def submit_kyc(body: KycSubmit, request: Request):
 
     name = " ".join(body.full_name.split())
     result = await kyc.get_provider().verify(pan, name, body.dob)
+    status, reason, why = result["status"], result["reason"] or None, "Possible screening-list match"
+    # Nor may it do so after the team has said no: once compliance has rejected a screening match on
+    # this account, a check the provider would pass goes to the team again instead of straight through.
+    rejected_at = prior.get("screening_rejected_at")
+    if rejected_at and status == "verified":
+        status, reason = "review", kyc.NEEDS_REVIEW
+        why = "Submitted again after compliance rejected a screening match on this account"
     record = {
-        "status": result["status"],
-        "reason": result["reason"] or None,
+        "status": status,
+        "reason": reason,
         "provider": kyc.get_provider().name,
         "provider_ref": result["ref"],
         "pan_encrypted": crypto.encrypt(pan),
@@ -70,17 +77,17 @@ async def submit_kyc(body: KycSubmit, request: Request):
         "name": name,
         "dob_encrypted": crypto.encrypt(body.dob.isoformat()),
         "consent_at": datetime.utcnow().isoformat(),
-        "verified_at": datetime.utcnow().isoformat() if result["status"] == "verified" else None,
+        "verified_at": datetime.utcnow().isoformat() if status == "verified" else None,
     }
+    if rejected_at:
+        record["screening_rejected_at"] = rejected_at
+    if status == "review":
+        # Before the status changes: a user left in "review" with no alert could never be decided
+        # (they can't resubmit, and staff decide a review through its alert). The other way round,
+        # an alert whose user isn't in review can simply be dismissed.
+        await kyc.open_review(uid, result["ref"], why)
     await db.users.update_one({"id": uid}, {"$set": {"kyc": record}})
-    await audit.record("kyc_" + result["status"], uid, {"ref": result["ref"], "pan": record["masked_pan"]}, request)
-    if result["status"] == "review":
-        await db.aml_alerts.insert_one({
-            "id": f"AML{result['ref'][3:]}", "user_id": uid, "txn_id": None, "amount": 0, "recipient": None,
-            "outcome": "review", "rules": [{"rule": "name_screening", "severity": "review", "why": "Possible screening-list match"}],
-            "status": "open", "created_at": datetime.utcnow(),
-        })
-    if result["status"] == "verified":
-        await notify.send(uid, "security", "KYC complete", "Your identity is verified. Your payment limits are now ₹1,00,000 a day.")
-    return {"status": result["status"], "reason": result["reason"] or None, "masked_pan": record["masked_pan"]}
-
+    await audit.record("kyc_" + status, uid, {"ref": result["ref"], "pan": record["masked_pan"]}, request)
+    if status == "verified":
+        await kyc.notify_verified(uid)
+    return {"status": status, "reason": reason, "masked_pan": record["masked_pan"]}

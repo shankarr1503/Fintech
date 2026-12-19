@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, Share, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { getReceipt, Receipt } from '../../src/services/receipt';
 import { getPaymentStatus, paymentByKey } from '../../src/services/api';
+import { useOnReturn } from '../../src/game/useData';
 import { VoxelCoin } from '../../src/ui/three/Voxel';
 import { Amount, Button, Divider, Label, NATIVE, Small, useStatusBar } from '../../src/ui/kit';
 import { C, F, GUTTER, R, STATUS_BG, themed } from '../../src/ui/theme';
@@ -54,14 +55,40 @@ export default function PaymentSuccess() {
     ]).start();
   }, [r, router, pop, rise]);
 
+  // On hold: our team decides it later, usually long after this screen was opened. If the receipt
+  // is still (or again) on screen then, e.g. the app was reopened to it, it must not go on saying
+  // "no money has moved" about a payment that has since been sent. Ask each time it comes back into view.
+  const heldTxn = r?.status === 'on_hold' ? r.txnId : '';
+  useOnReturn(
+    useCallback(
+      (onScreen) => {
+        if (!heldTxn) return;
+        getPaymentStatus(heldTxn)
+          .then((latest) => {
+            if (!onScreen() || latest.status === 'on_hold') return;
+            setR((cur) =>
+              cur && cur.status === 'on_hold'
+                ? { ...cur, status: latest.status, reason: latest.reason, coins: latest.coins_earned ?? cur.coins, ref: latest.rail_ref || cur.ref }
+                : cur,
+            );
+          })
+          .catch(() => {}); // offline: the receipt stays as it was, and is asked again next time
+      },
+      [heldTxn],
+    ),
+  );
+
   // Pending or unknown: keep asking for the final answer, one request at a time. Late answers after
   // unmount or after a final state are ignored.
   const first = useRef(r).current;
+  // A held payment that has been released is waiting for the bank like any other.
+  const released = first?.status === 'on_hold' && r?.status === 'pending';
+  const watch = useMemo<Receipt | null>(() => (first && released ? { ...first, status: 'pending' } : first), [first, released]);
   const [stillPending, setStillPending] = useState(false);
   useEffect(() => {
-    if (!first || (first.status !== 'pending' && first.status !== 'unknown') || (!first.txnId && !first.key)) return;
-    const key = first.key;
-    let txnId = first.txnId;
+    if (!watch || (watch.status !== 'pending' && watch.status !== 'unknown') || (!watch.txnId && !watch.key)) return;
+    const key = watch.key;
+    let txnId = watch.txnId;
     let notFound = false;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -95,7 +122,7 @@ export default function PaymentSuccess() {
       }
       if (Date.now() - started >= POLL_FOR_MS) {
         // Minutes later the server still has no record of the key: the request never arrived.
-        if (notFound && first.status === 'unknown') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
+        if (notFound && watch.status === 'unknown') setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
         else setStillPending(true);
         return;
       }
@@ -107,7 +134,7 @@ export default function PaymentSuccess() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [first]);
+  }, [watch]);
 
   if (!r) return null;
   const state = STATE[r.status] ?? STATE.success;

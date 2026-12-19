@@ -38,6 +38,14 @@ export default function PayPicker() {
     return list.filter((p) => p.name.toLowerCase().includes(lower) || p.upi_id.toLowerCase().includes(lower));
   }, [data, query]);
 
+  // Latest change first. A payment that was on hold, or waiting for the bank, keeps the time it was
+  // made when it is decided later; by that time alone it could sit below the rows shown here, and
+  // the user who has just been told about it wouldn't find it.
+  const history = useMemo(() => {
+    const changed = (t: any): string => t.updated_at || t.timestamp || '';
+    return [...(data?.history ?? [])].sort((a, b) => changed(b).localeCompare(changed(a))).slice(0, 6);
+  }, [data]);
+
   const direct = UPI_RE.test(query) ? query : PHONE_RE.test(query) ? `${query}@upi` : null;
   const pay = (to: string, name = '') => router.push({ pathname: '/pay/amount', params: { to, name, mode } });
   const verb = mode === 'pay' ? 'Pay' : 'Request from';
@@ -102,7 +110,7 @@ export default function PayPicker() {
 
               <Section title="History">
                 <Card padded={false} style={{ paddingHorizontal: 16 }}>
-                  {(data?.history ?? []).slice(0, 6).map((t, i) => {
+                  {history.map((t, i) => {
                     const sent = t.type === 'sent' || t.type === 'upi_send';
                     const who = sent ? t.to || t.recipient : t.from;
                     const status = STATUS[t.status];

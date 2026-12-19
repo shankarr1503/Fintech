@@ -14,6 +14,7 @@ from typing import Dict, Optional
 
 from ..db import db
 from ..utils import ist_day_start_utc, ist_month_start_utc
+from . import audit, notify
 
 PAN_RE = re.compile(r"^[A-Z]{3}P[A-Z]\d{4}[A-Z]$")  # 4th letter P = individual
 
@@ -25,6 +26,12 @@ TIERS: Dict[str, Dict[str, int]] = {
 
 # Sandbox name-screening list (stand-in for a sanctions/PEP database).
 SCREENING_LIST = {"SANCTIONED PERSON", "TEST PEP"}
+
+# Shown to the user while an identity check waits for compliance staff.
+NEEDS_REVIEW = "Needs a manual check by our compliance team"
+# Shown to the user when compliance turns down a name-screening review. Deliberately says nothing
+# about screening lists or why: the user can check their details and submit again.
+REVIEW_REJECTED = "We couldn't verify your identity with the details you gave. Please check them and submit again."
 
 
 def mask_pan(pan: str) -> str:
@@ -50,7 +57,7 @@ class SandboxKycProvider:
         if pan.endswith("X"):
             return {"status": "failed", "reason": "Name doesn't match PAN records", "ref": ref}
         if full_name.upper() in SCREENING_LIST:
-            return {"status": "review", "reason": "Needs a manual check by our compliance team", "ref": ref}
+            return {"status": "review", "reason": NEEDS_REVIEW, "ref": ref}
         return {"status": "verified", "reason": "", "ref": ref}
 
 
@@ -60,6 +67,46 @@ def get_provider():
 
 def tier_of(user: dict) -> str:
     return "verified" if user.get("kyc", {}).get("status") == "verified" else "none"
+
+
+async def notify_verified(user_id: str):
+    await notify.send(user_id, "security", "KYC complete", "Your identity is verified. Your payment limits are now ₹1,00,000 a day.")
+
+
+async def open_review(user_id: str, ref: str, why: str):
+    """Put an identity check in the compliance queue. The alert is the only handle staff have on a
+    review (aml.decide), so it must exist before the user's status says "review"."""
+    await db.aml_alerts.insert_one({
+        "id": f"AML{ref[3:]}", "user_id": user_id, "txn_id": None, "amount": 0, "recipient": None,
+        "outcome": "review", "rules": [{"rule": "name_screening", "severity": "review", "why": why}],
+        "status": "open", "created_at": datetime.utcnow(),
+    })
+
+
+async def decide_review(user_id: str, approve: bool) -> Optional[str]:
+    """Compliance decided a name-screening review: review -> verified, or review -> failed so the
+    user can submit again. Atomic on the status. Returns the new status, or None if the user isn't
+    under review.
+
+    A rejection is remembered on the record (`screening_rejected_at`): the provider screens the name
+    as typed, so without it the user could submit again with the name changed a little and be
+    verified with nobody looking. Later submissions go back to review instead (routers/kyc.py)."""
+    now = datetime.utcnow().isoformat()
+    if approve:
+        change = {"kyc.status": "verified", "kyc.reason": None, "kyc.verified_at": now}
+    else:
+        change = {"kyc.status": "failed", "kyc.reason": REVIEW_REJECTED, "kyc.screening_rejected_at": now}
+    user = await db.users.find_one_and_update({"id": user_id, "kyc.status": "review"}, {"$set": change}, return_document=True)
+    if not user:
+        return None
+    record = user["kyc"]
+    # In the user's own trail, so no request: the reviewer's IP and device aren't the user's.
+    await audit.record("kyc_" + record["status"], user_id, {"ref": record.get("provider_ref"), "pan": record.get("masked_pan"), "source": "compliance"})
+    if approve:
+        await notify_verified(user_id)
+    else:
+        await notify.send(user_id, "security", "Identity check not completed", REVIEW_REJECTED)
+    return record["status"]
 
 
 async def spent_since(user_id: str, since: datetime) -> float:

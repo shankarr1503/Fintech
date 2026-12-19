@@ -10,6 +10,11 @@ A payment reaches a terminal state exactly once (an atomic pending -> final
 update), so a webhook arriving twice, late, or out of order can't pay coins or
 send alerts twice.
 
+A held payment leaves on_hold only by a compliance decision (services/aml.py):
+released, it becomes pending and takes the same road to the bank as any other
+payment (`dispatch`); rejected, it becomes failed without ever being sent.
+Both moves are atomic on the status, so two reviewers can't decide it twice.
+
 `SandboxUpiRail` stands in for a UPI PSP/bank partner (e.g. via a payment
 aggregator's UPI API). It has magic payee IDs for testing, like card sandboxes:
     fail@coinquest     -> declined by the payee's bank
@@ -102,6 +107,12 @@ rail = SandboxUpiRail()
 breaker = CircuitBreaker()
 
 UNAVAILABLE = "UPI is temporarily unavailable at the bank. You haven't been charged. Please try again in a minute."
+WAITING = "Waiting for the bank to confirm"
+# Reasons stored on the payment and shown in the app's history. A held or rejected payment was never
+# sent to the rail, which is how we know no money moved. (Failure reasons end without a full stop:
+# the receipt and the "Payment failed" alert add their own.)
+HELD = "Held for a routine security check. We'll update you within 24 hours; no money has moved."
+HOLD_REJECTED = "Stopped after a security check. No money has moved"
 
 
 # ---------------------------------------------------------------- per-user payment lock
@@ -201,6 +212,12 @@ async def idempotency_abort(user_id: str, key: Optional[str]):
         await db.idempotency.delete_one({"user_id": user_id, "key": key, "state": "processing"})
 
 
+async def idempotency_refresh(user_id: str, txn_id: str, response: Dict[str, Any]):
+    """A held payment was decided after its request had been answered "on hold, no money has moved".
+    A retry with the same key must get the decided state, not that old answer."""
+    await db.idempotency.update_many({"user_id": user_id, "txn_id": txn_id, "state": "done"}, {"$set": {"response": response}})
+
+
 # ---------------------------------------------------------------- settlement
 
 def public(txn: Dict[str, Any]) -> Dict[str, Any]:
@@ -247,9 +264,156 @@ async def settle(txn_id: str, status: str, reason: str = "", source: str = "rail
     return {**public(txn), "reward": reward}
 
 
+async def dispatch(txn: Dict[str, Any]) -> Dict[str, Any]:
+    """Send a stored `pending` payment to the rail and apply its answer. The one road to the bank,
+    for a payment the user has just made and for a held one that compliance released.
+
+    Raises RailUnavailable when the rail took nothing. What becomes of the payment then is the
+    caller's call: a new payment fails while the user is still looking at it; a released one goes
+    back on hold for staff to retry."""
+    txn_id, uid, amount, recipient = txn["id"], txn["user_id"], txn["amount"], txn["recipient"]
+    try:
+        answer = await rail.pay(txn)
+        breaker.success()
+    except RailUnavailable:
+        breaker.failure()
+        raise
+    except RailTimeout:
+        breaker.failure()
+        # Money may or may not have moved: keep it pending and let the webhook / reconciliation decide.
+        await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"reason": WAITING}})
+        return {**public({**txn, "reason": WAITING}), "reward": {}}
+
+    await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"rail_ref": answer["rail_ref"]}})
+    txn["rail_ref"] = answer["rail_ref"]
+    if answer["status"] == "pending":
+        await notify.send(uid, "debit", "Payment pending", f"₹{amount:,.0f} to {recipient} is waiting for the bank to confirm.", {"txn_id": txn_id})
+        return {**public({**txn, "reason": WAITING}), "reward": {}}
+    settled = await settle(txn_id, answer["status"], answer.get("reason", ""))
+    if settled is None:
+        # A webhook settled it between the rail's answer and ours; report what it decided.
+        settled = {**public(await db.upi_transactions.find_one({"id": txn_id})), "reward": {}}
+    return settled
+
+
+# ---------------------------------------------------------------- compliance decisions on held payments
+# Both run under user_lock (see aml.decide) and are atomic on the status, like settle.
+
+async def _back_on_hold(txn_id: str) -> Optional[Dict[str, Any]]:
+    """Undo a release that never reached the rail: pending -> on_hold, atomically, so a payment that
+    something else has settled meanwhile is left alone. Returns the payment as it was, or None."""
+    return await db.upi_transactions.find_one_and_update(
+        {"id": txn_id, "status": "pending"},
+        {"$set": {"status": "on_hold", "reason": HELD, "updated_at": datetime.utcnow()}, "$unset": {"sent_at": ""}},
+    )
+
+
+async def _stored(txn_id: str) -> Dict[str, Any]:
+    return {**public(await db.upi_transactions.find_one({"id": txn_id})), "reward": {}}
+
+
+def _release_notice(result: Dict[str, Any]) -> str:
+    """What became of a released payment, in the notice itself: the user shouldn't have to go and
+    find an old payment in their history to learn it."""
+    if result["status"] == "success":
+        return "It has been paid."
+    if result["status"] == "failed":
+        why = f": {result['reason']}" if result.get("reason") else ""
+        return f"It was sent to the bank but didn't go through{why}. If money left your account, your bank reverses it by the next working day."
+    return "It has been sent to your bank, which hasn't confirmed it yet. Your payment history shows the latest status; please don't pay again."
+
+
+async def release_hold(txn_id: str) -> Optional[Dict[str, Any]]:
+    """Compliance cleared a held payment: on_hold -> pending exactly once, then on to the rail.
+    Returns None if the payment isn't on hold.
+
+    The payment is only ever left in a state somebody can act on:
+    - Until the rail has been called, anything that goes wrong puts it back on hold and is raised
+      (RailUnavailable for a bank outage, the error itself otherwise). The user did nothing wrong and
+      isn't there to retry, so it must not fail, and it must not sit in `pending` unsent, where
+      reconciliation would ask the bank about a payment the bank never got. Staff release it again.
+    - Once the rail has been called, the release has happened and this returns the payment as it
+      stands, even if something broke after that: the payment is pending or settled, and a pending
+      one is settled by the bank's webhook or by reconciliation, like any other."""
+    if breaker.open:
+        raise RailUnavailable("circuit breaker open")
+    now = datetime.utcnow()
+    txn = await db.upi_transactions.find_one_and_update(
+        {"id": txn_id, "status": "on_hold"},
+        # `timestamp` stays the moment the user paid: limits already count it from then.
+        {"$set": {"status": "pending", "reason": WAITING, "updated_at": now, "sent_at": now}},
+        return_document=True,
+    )
+    if not txn:
+        return None
+    uid, details = txn["user_id"], {"txn_id": txn_id, "amount": txn["amount"]}
+    try:
+        # Entries in the user's own trail carry no request: the reviewer's IP and device aren't the user's.
+        await audit.record("payment_released", uid, details)
+    except BaseException:  # a cancelled request included: nothing has been sent yet
+        await _back_on_hold(txn_id)
+        raise
+    try:
+        result = await dispatch(txn)
+    except RailUnavailable:
+        # The rail took nothing.
+        if await _back_on_hold(txn_id):
+            await audit.record("payment_on_hold", uid, {**details, "why": "rail_unavailable"})
+            raise
+        # Something settled it after all (a webhook), so the rail did have it: report that state.
+        result = await _stored(txn_id)
+    except Exception:
+        # The rail was called and we don't know what it did, or its answer was being applied. Either
+        # way the payment has left hold; say what is stored rather than leave the hold's old answers
+        # ("no money has moved") standing.
+        logger.exception("Release of %s broke after the payment was sent to the rail", txn_id)
+        result = await _stored(txn_id)
+    try:
+        # Their own notice, as the hold had: settle's "paid"/"failed" is a debit alert the user may
+        # have switched off, and a timeout sends nothing.
+        await notify.send(
+            uid, "security", "Security check complete",
+            f"₹{txn['amount']:,.0f} to {txn['recipient']} passed our check and is no longer on hold. {_release_notice(result)}",
+            {"txn_id": txn_id},
+        )
+    except Exception:
+        logger.exception("Could not tell the user that %s was released", txn_id)
+    await idempotency_refresh(uid, txn_id, result)
+    return result
+
+
+async def reject_hold(txn_id: str) -> Optional[Dict[str, Any]]:
+    """Compliance refused a held payment: on_hold -> failed exactly once. It was never sent, so no
+    money moved, and as a failed payment it stops counting towards the user's limits.
+    Returns None if the payment isn't on hold."""
+    txn = await db.upi_transactions.find_one_and_update(
+        {"id": txn_id, "status": "on_hold"},
+        {"$set": {"status": "failed", "reason": HOLD_REJECTED, "updated_at": datetime.utcnow(), "settled_by": "compliance"}},
+        return_document=True,
+    )
+    if not txn:
+        return None
+    uid = txn["user_id"]
+    # The account may have been deleted while the payment was held (the record is kept by law):
+    # then there is nobody to tell, and nothing new about them should be stored.
+    if await db.users.find_one({"id": uid}):
+        await notify.send(
+            uid, "security", "Payment cancelled",
+            f"₹{txn['amount']:,.0f} to {txn['recipient']} was on hold for a security check and has been cancelled. No money has moved.",
+            {"txn_id": txn_id},
+        )
+    await audit.record("payment_failed", uid, {"txn_id": txn_id, "amount": txn["amount"], "source": "compliance", "reason": HOLD_REJECTED})
+    result = {**public(txn), "reward": {}}
+    await idempotency_refresh(uid, txn_id, result)
+    return result
+
+
 async def reconcile_stale(user_id: Optional[str] = None) -> int:
     """Ask the rail about payments stuck in pending (e.g. a webhook never arrived)."""
-    query: Dict[str, Any] = {"status": "pending", "timestamp": {"$lte": datetime.utcnow() - RECONCILE_AFTER}}
+    cutoff = datetime.utcnow() - RECONCILE_AFTER
+    # A payment released from hold is old by `timestamp` the moment it is sent. Go by `sent_at` for
+    # those, or we'd ask the rail about a payment still on its way there and settle it on that answer.
+    query: Dict[str, Any] = {"status": "pending", "timestamp": {"$lte": cutoff}, "sent_at": {"$not": {"$gt": cutoff}}}
     if user_id:
         query["user_id"] = user_id
     settled = 0

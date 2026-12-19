@@ -151,7 +151,7 @@ async def _send(uid: str, amount: float, recipient: str, note: str, body: "SendM
     if check["outcome"] != "allow":
         txn["aml_alert"] = await aml.raise_alert(uid, txn_id, amount, recipient, check)
     if check["outcome"] == "hold":
-        txn.update(status="on_hold", reason="Held for a routine security check. We'll update you within 24 hours; no money has moved.")
+        txn.update(status="on_hold", reason=payments.HELD)
         await db.upi_transactions.insert_one(dict(txn))
         await payments.idempotency_attach(uid, idempotency_key, txn_id)
         await audit.record("payment_on_hold", uid, {"txn_id": txn_id, "amount": amount, "rules": [h["rule"] for h in check["hits"]]}, request)
@@ -165,25 +165,10 @@ async def _send(uid: str, amount: float, recipient: str, note: str, body: "SendM
     await audit.record("payment_initiated", uid, {"txn_id": txn_id, "amount": amount, "aml": check["outcome"]}, request)
 
     try:
-        answer = await payments.rail.pay(txn)
-        payments.breaker.success()
+        return await payments.dispatch(txn)
     except payments.RailUnavailable:
-        payments.breaker.failure()
         await payments.settle(txn_id, "failed", "UPI was unavailable at the bank. You haven't been charged.", source="rail_unavailable")
         raise HTTPException(status_code=503, detail=payments.UNAVAILABLE)
-    except payments.RailTimeout:
-        payments.breaker.failure()
-        # Money may or may not have moved: keep it pending and let the webhook / reconciliation decide.
-        await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"reason": "Waiting for the bank to confirm"}})
-        return {**payments.public({**txn, "reason": "Waiting for the bank to confirm"}), "reward": {}}
-
-    await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"rail_ref": answer["rail_ref"]}})
-    txn["rail_ref"] = answer["rail_ref"]
-    if answer["status"] == "pending":
-        await notify.send(uid, "debit", "Payment pending", f"₹{amount:,.0f} to {recipient} is waiting for the bank to confirm.", {"txn_id": txn_id})
-        return {**payments.public({**txn, "reason": "Waiting for the bank to confirm"}), "reward": {}}
-    settled = await payments.settle(txn_id, answer["status"], answer.get("reason", ""))
-    return settled
 
 
 @router.get("/upi/transactions/{txn_id}")
@@ -193,7 +178,8 @@ async def payment_status(txn_id: str, request: Request):
     txn = await db.upi_transactions.find_one({"id": txn_id, "user_id": uid})
     if not txn:
         raise HTTPException(status_code=404, detail="Payment not found")
-    if txn["status"] == "pending" and datetime.utcnow() - txn["timestamp"] >= payments.RECONCILE_AFTER:
+    # A payment released from hold was sent later than it was made (see payments.reconcile_stale).
+    if txn["status"] == "pending" and datetime.utcnow() - (txn.get("sent_at") or txn["timestamp"]) >= payments.RECONCILE_AFTER:
         await payments.reconcile_stale(uid)
         txn = await db.upi_transactions.find_one({"id": txn_id})
     return payments.public(txn)

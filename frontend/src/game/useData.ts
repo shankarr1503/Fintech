@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import { useFocusEffect } from 'expo-router';
 import { useAuth } from '../context/AuthContext';
 
 /**
@@ -39,4 +41,28 @@ export function useUserData<T>(load: (userId: string) => Promise<T>, deps: unkno
   }, [run]);
 
   return { data, setData, loading, refreshing, refresh, reload: run, error, userId: user?.id ?? '' };
+}
+
+/**
+ * Runs `check` each time the screen comes back into view: when it gains focus, and when the app
+ * returns to the foreground with it on screen (the app lock covers a screen without blurring it).
+ * For things that change while the app isn't looking, such as a decision by our team.
+ * `check` must be memoised. It gets `onScreen`, which turns false once the screen is left, so an
+ * answer that arrives late can be dropped instead of overwriting something newer.
+ */
+export function useOnReturn(check: (onScreen: () => boolean) => void) {
+  useFocusEffect(
+    useCallback(() => {
+      let here = true;
+      const run = () => check(() => here);
+      run();
+      const sub = AppState.addEventListener('change', (state) => {
+        if (state === 'active') run();
+      });
+      return () => {
+        here = false;
+        sub.remove();
+      };
+    }, [check]),
+  );
 }
