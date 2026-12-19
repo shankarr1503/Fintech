@@ -251,12 +251,33 @@ def test_payments_run_one_at_a_time_per_user(client, monkeypatch):
     uid, h = new_user(client)
     monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 0.3)
     run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
-    busy = pay(client, uid, h, 130)
+    key = uuid.uuid4().hex
+    busy = pay(client, uid, h, 130, key=key)
     assert busy.status_code == 409 and "still being processed" in busy.json()["detail"]
+    # Refused, not started: the app must not take this for "this payment is in progress" and wait for it.
+    assert busy.json()["detail"] == "Another payment is still being processed. Please wait a moment."
+    assert payments.IN_PROGRESS not in busy.json()["detail"]
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).status_code == 404
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 0
     # A lock left behind by a crashed worker is taken over once it expires.
     run(db.payment_locks.update_one({"user_id": uid}, {"$set": {"expires_at": datetime.utcnow() - timedelta(seconds=1)}}))
-    assert pay(client, uid, h, 130).status_code == 200
+    assert pay(client, uid, h, 130, key=key).status_code == 200
     assert run(db.payment_locks.find_one({"user_id": uid})) is None
+
+
+def test_retry_while_the_first_request_is_running_is_told_to_wait(client):
+    uid, h = new_user(client)
+    key = uuid.uuid4().hex
+    assert pay(client, uid, h, 135, key=key).status_code == 200
+    # Put the key back to how it is while the first request is still inside the rail call.
+    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$set": {"state": "processing"}}))
+    retry = pay(client, uid, h, 135, key=key)
+    # The app matches this exact sentence and then follows the payment by key.
+    assert retry.status_code == 409 and retry.json()["detail"] == "This payment is still being processed"
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json() == {"status": "processing"}
+    # The refusal leaves the running request's key and payment alone.
+    assert run(db.idempotency.count_documents({"user_id": uid, "key": key})) == 1
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
 
 
 def test_unexpected_error_does_not_strand_the_idempotency_key(client, monkeypatch):

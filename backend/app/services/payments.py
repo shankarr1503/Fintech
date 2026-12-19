@@ -127,6 +127,9 @@ async def user_lock(user_id: str) -> AsyncIterator[None]:
             # Take over a lock whose holder died (the TTL monitor only sweeps once a minute).
             await db.payment_locks.delete_one({"user_id": user_id, "expires_at": {"$lt": now}})
             if time.monotonic() > deadline:
+                # Nothing was created for this request and its key is released. The app tells this apart
+                # from IN_PROGRESS below by wording (pay/amount.tsx matches the first sentence of each), so
+                # keep that sentence out of this message.
                 raise HTTPException(status_code=409, detail="Another payment is still being processed. Please wait a moment.")
             await asyncio.sleep(0.1)
     try:
@@ -136,6 +139,11 @@ async def user_lock(user_id: str) -> AsyncIterator[None]:
 
 
 # ---------------------------------------------------------------- idempotency
+
+# An earlier request with the same key is still running. The app matches this sentence (pay/amount.tsx)
+# and then waits for that payment by key instead of paying again, so no other refusal may contain it.
+IN_PROGRESS = "This payment is still being processed"
+
 
 def body_hash(body: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
@@ -158,7 +166,7 @@ async def idempotency_begin(user_id: str, key: Optional[str], fingerprint: str) 
         if prior["fingerprint"] != fingerprint:
             raise HTTPException(status_code=409, detail="This Idempotency-Key was already used for a different payment")
         if prior["state"] == "processing":
-            raise HTTPException(status_code=409, detail="This payment is still being processed")
+            raise HTTPException(status_code=409, detail=IN_PROGRESS)
         return {**prior["response"], "replayed": True}
 
 

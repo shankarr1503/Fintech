@@ -56,7 +56,7 @@ export default function AmountScreen() {
   const shake = useRef(new Animated.Value(0)).current;
   const { refresh } = useGame();
   useStatusBar('dark');
-  const { data, userId } = useUserData((id) => getUPILinkedAccounts(id));
+  const { data, userId, loading: accountsLoading } = useUserData((id) => getUPILinkedAccounts(id));
   // Anyone can put any name in a QR code or link, so the new-payee warning depends only on the UPI ID.
   const { data: history } = useUserData((id) => getUPIHistory(id));
   const payee = params.to?.toLowerCase();
@@ -77,6 +77,15 @@ export default function AmountScreen() {
     if (badAmount) Alert.alert("Can't use this amount", `The amount in this code can't be paid. Enter an amount from ₹${MIN_PAYMENT} to ₹${MAX_PAYMENT.toLocaleString('en-IN')}.`);
   }, [badAmount]);
 
+  // Payments (or a request) in flight: a count, because a retry under a new key starts inside the attempt
+  // it replaces, and a payment starts inside the PIN check that allowed it. Handlers read this ref;
+  // `busy` is the same fact for rendering, a render behind in them.
+  const inFlight = useRef(0);
+  const hold = useCallback((on: boolean) => {
+    inFlight.current += on ? 1 : -1;
+    setBusy(inFlight.current > 0);
+  }, []);
+
   const nudge = () => {
     haptic('medium');
     Animated.sequence(
@@ -85,7 +94,8 @@ export default function AmountScreen() {
   };
 
   const press = (k: string) => {
-    if (fixedAmount) return;
+    // Frozen while paying: the amount on screen has to stay the one being paid.
+    if (fixedAmount || inFlight.current) return;
     haptic();
     setAmount((a) => {
       if (k === 'del') return a.slice(0, -1);
@@ -102,18 +112,24 @@ export default function AmountScreen() {
   };
 
   // One key per payment attempt: retries after a timeout reuse it, so the server can never pay twice.
-  const idemKey = useRef(newKey());
+  // It is kept with the details it was made for and only replaced when pay() starts, never by a render:
+  // a key that changed under a payment in flight would have us ask the server about the wrong one.
+  const idem = useRef<{ key: string; sig: string } | null>(null);
+  // The details a payment is made of, and the ones on screen after the latest render.
+  const sig = JSON.stringify([params.to, value, note, account?.id ?? '']);
+  const shown = useRef(sig);
   useEffect(() => {
-    idemKey.current = newKey();
-  }, [value, note, params.to, account?.id]);
+    shown.current = sig;
+  }, [sig]);
 
+  // `key` is the one this attempt was sent with, handed over by pay() rather than read from the ref.
   const finish = useCallback(
-    (res: any) => {
+    (res: any, key: string) => {
       setReceipt({
         status: res.status,
         reason: res.reason,
         txnId: res.transaction_id,
-        key: idemKey.current,
+        key,
         amount: res.amount,
         name: params.name || params.to,
         upi: params.to,
@@ -131,23 +147,29 @@ export default function AmountScreen() {
   );
 
   const pay = useCallback(
-    async (opts: { stepUpToken?: string; confirmDuplicate?: boolean; rekeyed?: boolean } = {}) => {
-      setBusy(true);
+    async (opts: { stepUpToken?: string; confirmDuplicate?: boolean; rekeyed?: boolean; freshKey?: boolean } = {}) => {
+      const { rekeyed, freshKey, ...send } = opts;
+      // Same details as the last attempt: same key. Anything changed, or a retry that must not be answered
+      // with the earlier attempt: a new one.
+      if (freshKey || idem.current?.sig !== sig) idem.current = { key: newKey(), sig };
+      // Read once. The send, the lookup after a timeout and the receipt all use this value, and the
+      // amount, note and account are this call's own, so nothing below can drift from what was sent.
+      const key = idem.current.key;
+      hold(true);
       try {
-        const { rekeyed, ...send } = opts;
-        finish(await sendMoneyUPI(userId, params.to, value, note, account?.id ?? '', { idempotencyKey: idemKey.current, ...send }));
+        finish(await sendMoneyUPI(userId, params.to, value, note, account?.id ?? '', { idempotencyKey: key, ...send }), key);
       } catch (e: any) {
         const status = e?.response?.status;
         const detail = errorMessage(e);
         if (!e?.response) {
           // Timed out or connection dropped: ask the server whether it got the payment before saying anything.
-          const known = await lookupPayment(idemKey.current);
+          const known = await lookupPayment(key);
           // Still unknown (unreachable, or not seen yet while the original request may be on its way):
           // the receipt keeps checking by idempotency key and tells them not to pay again.
-          if (!known) finish({ status: 'unknown', amount: value, transaction_id: '' });
+          if (!known) finish({ status: 'unknown', amount: value, transaction_id: '' }, key);
           // Received but not finished yet: the receipt looks the transaction up by idempotency key.
-          else if (known.status === 'processing') finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' });
-          else finish(known);
+          else if (known.status === 'processing') finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' }, key);
+          else finish(known, key);
         } else if (status === 428) {
           // First large payment, or the earlier confirmation was spent or expired: ask for the PIN.
           if (opts.stepUpToken) setPinError('Your PIN confirmation expired. Confirm your PIN again.');
@@ -156,22 +178,31 @@ export default function AmountScreen() {
           // Only the 5-minute PIN confirmation lapsed; nothing was sent.
           setPinError('Your PIN confirmation expired. Confirm your PIN again.');
           setAskPin(true);
-        } else if (status === 409 && detail.includes('still being processed')) {
+        } else if (status === 409 && detail.includes('This payment is still being processed')) {
           // An earlier try with this key reached the server and is still running: wait for it, don't pay again.
-          finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' });
+          // The whole sentence, because "Another payment is still being processed" is a different refusal.
+          finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' }, key);
+        } else if (status === 409 && detail.includes('Another payment is still being processed')) {
+          // A different payment of theirs holds the server's one-at-a-time lock. Nothing was created for
+          // this key, so there is nothing to wait for: say it wasn't sent, without speaking for the other one.
+          Alert.alert('Payment not sent', `${detail}\n\nThis payment was not sent. Try again once the other one has finished.`);
         } else if (status === 409 && detail.includes('already used for a different payment')) {
-          // The key belongs to an attempt with other details, and nothing was sent for this one: retry once with a new key.
-          idemKey.current = newKey();
-          if (!opts.rekeyed) await pay({ ...opts, rekeyed: true });
-          else Alert.alert('Payment not sent', 'Something went wrong on our side. No money has left your account. Please try again.');
+          // The key belongs to an attempt with other details, and nothing was sent for this one: retry once
+          // with a new key. That attempt is its own pay() call, so it carries the new key through to its receipt.
+          if (!opts.rekeyed) await pay({ ...opts, rekeyed: true, freshKey: true });
+          else {
+            // Drop the refused key so the next swipe doesn't send it again.
+            idem.current = null;
+            Alert.alert('Payment not sent', 'Something went wrong on our side. No money has left your account. Please try again.');
+          }
         } else if (status === 409 && detail.includes('a moment ago')) {
           Alert.alert('Pay again?', detail, [
             { text: 'Cancel', style: 'cancel' },
             {
               text: 'Pay again',
+              // A second payment on purpose, so it gets a key of its own.
               onPress: () => {
-                idemKey.current = newKey();
-                pay({ ...opts, confirmDuplicate: true });
+                pay({ ...opts, confirmDuplicate: true, freshKey: true });
               },
             },
           ]);
@@ -184,16 +215,19 @@ export default function AmountScreen() {
           Alert.alert('Payment not sent', `${detail}${status === 503 ? '' : '\n\nNo money has left your account.'}`);
         }
       } finally {
-        setBusy(false);
+        hold(false);
       }
     },
-    [userId, params.to, value, note, account, finish, router],
+    [userId, params.to, value, note, account, sig, finish, router, hold],
   );
 
   const submit = useCallback(async () => {
-    if (!valid || busy) return;
+    if (!valid || inFlight.current) return;
+    // Until the linked accounts have loaded there is no account to pay from, and one arriving during the
+    // attempt would be shown next to a payment that wasn't sent with it.
+    if (!request && accountsLoading) return;
     if (request) {
-      setBusy(true);
+      hold(true);
       try {
         await requestMoneyUPI(userId, params.to, value, note);
         Alert.alert('Request saved', `Your request to ${name} for ₹${value.toLocaleString('en-IN')} is saved under Pay. CoinQuest can’t send UPI collect requests yet, so share your UPI ID with them to get paid.`);
@@ -201,26 +235,42 @@ export default function AmountScreen() {
       } catch (e) {
         Alert.alert('Request failed', errorMessage(e));
       } finally {
-        setBusy(false);
+        hold(false);
       }
       return;
     }
     if (value >= STEP_UP_AMOUNT) setAskPin(true);
     else pay();
-  }, [valid, busy, request, userId, params.to, value, note, name, router, pay]);
+  }, [valid, request, accountsLoading, userId, params.to, value, note, name, router, pay, hold]);
 
+  // Checking the PIN is part of the attempt. From the moment the PIN is submitted the details are frozen
+  // and the sheet can't be closed, so the payment that follows is the one the sheet and the screen showed,
+  // and no second attempt can start beside it.
   const confirmPin = async (pin: string) => {
+    if (inFlight.current) return;
+    const asked = sig;
+    hold(true);
     setPinBusy(true);
     setPinError(null);
     try {
       const { step_up_token } = await verifyPin(pin);
       setAskPin(false);
-      pay({ stepUpToken: step_up_token });
+      // Nothing can edit the details while held. If they differ all the same, never pay an amount that
+      // isn't the one on screen.
+      if (shown.current !== asked) Alert.alert('Payment not sent', 'The payment details changed while your PIN was being checked. No money has left your account. Check them and swipe again.');
+      // pay() takes its own hold before this one is released below.
+      else pay({ stepUpToken: step_up_token });
     } catch (e) {
       setPinError(errorMessage(e, 'Wrong PIN'));
     } finally {
       setPinBusy(false);
+      hold(false);
     }
+  };
+
+  // Not while the PIN is being checked: a closed sheet would still be followed by the payment.
+  const closePin = () => {
+    if (!inFlight.current) setAskPin(false);
   };
 
   const fontSize = amount.length > 7 ? 52 : amount.length > 5 ? 62 : 72;
@@ -258,7 +308,10 @@ export default function AmountScreen() {
           <TextInput selectionColor={C.ink} cursorColor={C.ink}
             autoFocus
             value={note}
-            onChangeText={setNote}
+            editable={!busy}
+            onChangeText={(t) => {
+              if (!inFlight.current) setNote(t);
+            }}
             onBlur={() => setEditingNote(false)}
             placeholder="What's it for?"
             placeholderTextColor={C.ink3}
@@ -266,7 +319,7 @@ export default function AmountScreen() {
             style={styles.noteInput}
           />
         ) : (
-          <Pressable onPress={() => setEditingNote(true)} style={styles.note} accessibilityRole="button" accessibilityLabel={note ? `Note: ${note}. Edit` : 'Add a note'}>
+          <Pressable disabled={busy} onPress={() => setEditingNote(true)} style={styles.note} accessibilityRole="button" accessibilityLabel={note ? `Note: ${note}. Edit` : 'Add a note'}>
             <Feather name={note ? 'edit-3' : 'plus'} size={13} color={C.ink2} />
             <Text style={styles.noteText} numberOfLines={1}>
               {note || 'Add a note'}
@@ -278,12 +331,13 @@ export default function AmountScreen() {
       <View style={{ flex: 1 }} />
 
       {!fixedAmount && (
-        <View style={styles.keypad}>
+        <View style={[styles.keypad, busy && { opacity: 0.4 }]}>
           {KEYS.map((k) => (
             <Pressable
               key={k}
+              disabled={busy}
               onPress={() => press(k)}
-              onLongPress={k === 'del' ? () => setAmount('') : undefined}
+              onLongPress={k === 'del' ? () => !inFlight.current && setAmount('') : undefined}
               style={({ pressed }) => [styles.key, pressed && { backgroundColor: C.paperDeep }]}
               accessibilityRole="button"
               accessibilityLabel={k === 'del' ? 'Delete' : k === '.' ? 'Decimal point' : k}
@@ -296,7 +350,7 @@ export default function AmountScreen() {
 
       <View style={styles.bottom}>
         {!request && account && (
-          <Pressable onPress={() => setPicking(true)} style={styles.from} accessibilityRole="button" accessibilityLabel={`Pay from ${account.bank}. Change`} testID="pay-from">
+          <Pressable disabled={busy} onPress={() => setPicking(true)} style={styles.from} accessibilityRole="button" accessibilityLabel={`Pay from ${account.bank}. Change`} testID="pay-from">
             <View style={styles.bankDot}>
               <Feather name="credit-card" size={14} color={C.ink} />
             </View>
@@ -310,8 +364,8 @@ export default function AmountScreen() {
           <Button label={value ? `Request ₹${value.toLocaleString('en-IN')}` : 'Enter an amount'} disabled={!valid} loading={busy} onPress={submit} testID="request-btn" />
         ) : (
           <SwipeToPay
-            label={!online ? 'You’re offline' : value ? `Swipe to pay ₹${value.toLocaleString('en-IN')}` : 'Enter an amount'}
-            disabled={!valid || !online}
+            label={!online ? 'You’re offline' : !value ? 'Enter an amount' : accountsLoading ? 'Loading your accounts…' : `Swipe to pay ₹${value.toLocaleString('en-IN')}`}
+            disabled={!valid || !online || accountsLoading}
             busy={busy}
             onComplete={submit}
             testID="swipe-pay"
@@ -330,7 +384,7 @@ export default function AmountScreen() {
               subtitle={a.is_primary ? 'Primary · balance hidden' : 'Balance hidden'}
               right={<Feather name={on ? 'check-circle' : 'circle'} size={20} color={on ? C.green : C.lineStrong} />}
               onPress={() => {
-                setSource(a.id);
+                if (!inFlight.current) setSource(a.id);
                 setPicking(false);
               }}
             />
@@ -338,7 +392,7 @@ export default function AmountScreen() {
         })}
         <Small style={{ marginTop: 10 }}>Your balance is checked by the bank when you pay. We never store your UPI PIN.</Small>
       </Sheet>
-      <Sheet visible={askPin} onClose={() => setAskPin(false)} title="Confirm with PIN">
+      <Sheet visible={askPin} onClose={closePin} title="Confirm with PIN">
         <PinPad
           title={`₹${value.toLocaleString('en-IN')} to ${params.name || name}`}
           subtitle="Payments of ₹2,000 or more need your PIN"
