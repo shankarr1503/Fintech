@@ -65,6 +65,10 @@ async def get_savings_suggestions(user_id: str):
     remaining = analytics['remaining_balance']
     spending = analytics['this_month_spending']
     
+    # Nothing left over (or nothing recorded yet): there is no amount to suggest, so don't show three plans of ₹0.
+    if remaining <= 0:
+        return []
+
     suggestions = []
     
     # Safe savings amount (50-30-20 rule)

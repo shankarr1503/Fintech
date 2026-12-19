@@ -177,11 +177,14 @@ export default function Home() {
             </Small>
             <Small color={C.nightMuted}>
               Spent <Text style={styles.heroNum}>{formatCompact(d.spending.this_month)}</Text>
-              <Text style={{ color: C.nightText }}>
-                {'  '}
-                {d.spending.change_percentage > 0 ? '↑' : '↓'}
-                {Math.abs(d.spending.change_percentage)}%
-              </Text>
+              {/* The arrow compares with last month, so it only shows when last month has spending. */}
+              {d.spending.last_month > 0 && (
+                <Text style={{ color: C.nightText }}>
+                  {'  '}
+                  {d.spending.change_percentage > 0 ? '↑' : '↓'}
+                  {Math.abs(d.spending.change_percentage)}%
+                </Text>
+              )}
             </Small>
           </View>
         </Card>

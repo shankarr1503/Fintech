@@ -67,7 +67,7 @@ The game engine is server-side (`backend/app/services/game.py`). Every money end
 | **Accessibility** | WCAG AA text contrast in light and dark mode, visible keyboard focus and a skip link on web, screen-reader labels and states on every control, no horizontal scrolling down to 320px. |
 | **Offline** | A banner appears when you're offline, and payments won't start until you're back. A payment interrupted by the network is checked with the server before anything is shown. |
 
-**CoinQuest is not certified or licensed yet.** The UPI rail, KYC provider, bills, credit score and vouchers are sandboxes or sample data. In demo mode the app says so, and with `DEMO_MODE=false` the sample data is switched off. See [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
+**CoinQuest is not certified or licensed yet.** The UPI rail, KYC provider, bills, credit score and vouchers are sandboxes or sample data. In demo mode the app says so, and with `DEMO_MODE=false` the sample data is switched off and new accounts start empty. Sample rows a demo already wrote to a database stay there, so give a real deployment its own database (see [Deploy](#deploy) for the clean-up if you can't). See [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
 ## Run it
 
@@ -92,7 +92,7 @@ yarn start                    # press w for web, or scan with Expo Go
 yarn lint && npx tsc --noEmit
 ```
 
-To sign in, enter any valid Indian mobile number and type the OTP. New users then confirm they're 18 or older and accept the Terms, and set a PIN. In demo mode (`DEMO_MODE=true`) the OTP is shown on screen. Weak PINs such as 1234 or 1111 are refused. New players get a starter world with demo transactions, debts and a savings goal.
+To sign in, enter any valid Indian mobile number and type the OTP. New users then confirm they're 18 or older and accept the Terms, and set a PIN. In demo mode (`DEMO_MODE=true`) the OTP is shown on screen. Weak PINs such as 1234 or 1111 are refused. In demo mode, new players get a starter world with sample transactions, debts and a savings goal; with `DEMO_MODE=false` a new account starts empty.
 
 ### Sandbox test values
 
@@ -118,7 +118,7 @@ Backend settings go in `backend/.env` (see `.env.example`):
 | `SECRET_KEY` | random per run in demo mode | Signs session tokens. With `DEMO_MODE=false` the server won't start without it (32+ characters), `FIELD_ENCRYPTION_KEY`, `MONGO_URL` and `WEBHOOK_SECRET` |
 | `FIELD_ENCRYPTION_KEY` | random per run (demo only) | AES-256 key (base64, 32 bytes) for PAN and DOB. The API won't start without it outside demo mode |
 | `WEBHOOK_SECRET` | | Shared with the payment partner to sign webhooks |
-| `ADMIN_API_KEY` | admin API off | Enables `/api/admin/*`: audit verification, AML alerts, reconciliation |
+| `ADMIN_API_KEY` | admin API off | Enables `/api/admin/*`: audit verification, AML alerts, reconciliation, sample-data purge |
 | `REQUIRE_HTTPS` | on outside demo | Refuses plain-HTTP requests |
 | `IDLE_TIMEOUT_MINUTES` | `15` | Session idle timeout |
 | `PUSH_ENABLED` | `false` | Sends Expo push notifications |
@@ -160,6 +160,11 @@ cd deploy && docker compose up -d
 ```
 
 Schedule `POST /api/admin/payments/reconcile` (with the `X-Admin-Key` header) every minute.
+
+Start a real deployment on a database that has never run in demo mode. Demo mode seeds each new account with sample transactions, debts and a savings goal, and turning `DEMO_MODE` off stops new seeding but doesn't remove rows that are already stored. If a database does hold them:
+
+- Seeded rows are stored with `"sample": true`. `POST /api/admin/sample-data/purge` (with the `X-Admin-Key` header, only while `DEMO_MODE=false`) reports how many transactions, debts and savings goals it would remove; add `?apply=true` to delete them.
+- Rows seeded by a version before the flag existed have no marker. This includes every account created with `DEMO_MODE=false` before sign-up seeding was limited to demo mode. Add `untagged_signup_rows=true` to also match unflagged rows written within 5 seconds of their account's creation, which is when sign-up seeding ran. That is a match on timing, so run it without `apply` first and check the counts against what you expect.
 
 Before handling real money, you need these partners; they replace the sandbox and mock endpoints:
 - **SMS:** a provider to send OTPs.

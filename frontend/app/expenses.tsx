@@ -35,9 +35,14 @@ export default function Spending() {
     <Screen title="Spending" kicker={new Date().toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })} refreshing={refreshing} onRefresh={refresh}>
       <Card style={{ marginTop: 14, borderRadius: R.lg, padding: 22 }}>
         <Amount value={summary.this_month_spending} display size={46} />
-        <Body style={{ marginTop: 6 }}>
-          <Strong color={up ? C.red : C.green}>{Math.abs(summary.change_percentage)}% {up ? 'more' : 'less'}</Strong> than by this day last month
-        </Body>
+        {/* A comparison needs something to compare with: no line when last month has no spending. */}
+        {summary.last_month_spending > 0 ? (
+          <Body style={{ marginTop: 6 }}>
+            <Strong color={up ? C.red : C.green}>{Math.abs(summary.change_percentage)}% {up ? 'more' : 'less'}</Strong> than by this day last month
+          </Body>
+        ) : cats.length === 0 ? (
+          <Body style={{ marginTop: 6 }}>No spending recorded yet this month</Body>
+        ) : null}
         <View style={[styles.split, { marginTop: 18 }]}>
           <View style={{ flex: 1 }}>
             <Small>Per day</Small>
@@ -77,6 +82,12 @@ export default function Spending() {
 
       <Section title="By category">
         <Card padded={false}>
+          {cats.length === 0 && (
+            <View style={{ padding: 16 }}>
+              <Strong>Nothing to break down yet</Strong>
+              <Small style={{ marginTop: 4 }}>Your spending will be grouped here once there are transactions this month.</Small>
+            </View>
+          )}
           {cats.map(([c, v], i) => (
             <View key={c} style={[{ padding: 16 }, i > 0 && styles.line]}>
               <View style={styles.between}>

@@ -29,7 +29,7 @@ async def get_dashboard(user_id: str):
     recent_txns_raw = await db.transactions.find({"user_id": user_id}).sort("date", -1).to_list(5)
     recent_txns = serialize_doc(recent_txns_raw)
     
-    # Generate one recommended action
+    # Generate one recommended action. None when there is nothing to base one on (a new, empty account).
     action = None
     if total_debt > 0 and analytics['remaining_balance'] > total_emi:
         action = {
@@ -45,7 +45,7 @@ async def get_dashboard(user_id: str):
             "description": f"Great month! Move ₹{int(analytics['remaining_balance'] * 0.2):,} to your savings goal.",
             "action_id": "savings_boost"
         }
-    else:
+    elif analytics['transaction_count'] > 0:
         action = {
             "type": "expense",
             "title": "Review Expenses",

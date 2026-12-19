@@ -3,6 +3,7 @@ import { StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { analyzeDebts, getAllAccounts, getCreditScore, getDashboard, getSavingsGoals } from '../../src/services/api';
 import { useUserData } from '../../src/game/useData';
+import { useDemo } from '../../src/services/appConfig';
 import { TxnRow } from '../../src/ui/rows';
 import { Amount, Body, Card, Divider, ErrorState, IconMark, IconName, Label, Ring, Row, Screen, Section, SkeletonScreen, Small, Strong, Title } from '../../src/ui/kit';
 import { C, R, SERIES, themed } from '../../src/ui/theme';
@@ -10,6 +11,7 @@ import { formatCompact } from '../../src/utils/format';
 
 export default function MoneyTab() {
   const router = useRouter();
+  const demo = useDemo();
   const go = (r: string) => router.push(r as any);
   const { data, loading, refreshing, refresh } = useUserData(async (id) => {
     const [dash, accounts, goals, debts, credit] = await Promise.all([
@@ -75,14 +77,21 @@ export default function MoneyTab() {
       <Section title="Spent this month" action="Details" onAction={() => go('/expenses')}>
         <Card>
           <Amount value={dash.spending.this_month} size={24} />
-          <Small style={{ marginTop: 2 }}>
-            {dash.spending.change_percentage > 0 ? `${dash.spending.change_percentage}% more` : `${Math.abs(dash.spending.change_percentage)}% less`} than this point last month
-          </Small>
-          <View style={styles.stack}>
-            {cats.map(([cat, v], i) => (
-              <View key={cat} style={{ flex: v, backgroundColor: STACK[i % STACK.length] }} />
-            ))}
-          </View>
+          {/* A comparison needs something to compare with: no line when last month has no spending. */}
+          {dash.spending.last_month > 0 ? (
+            <Small style={{ marginTop: 2 }}>
+              {dash.spending.change_percentage > 0 ? `${dash.spending.change_percentage}% more` : `${Math.abs(dash.spending.change_percentage)}% less`} than this point last month
+            </Small>
+          ) : cats.length === 0 ? (
+            <Small style={{ marginTop: 2 }}>No spending recorded yet this month</Small>
+          ) : null}
+          {cats.length > 0 && (
+            <View style={styles.stack}>
+              {cats.map(([cat, v], i) => (
+                <View key={cat} style={{ flex: v, backgroundColor: STACK[i % STACK.length] }} />
+              ))}
+            </View>
+          )}
           {cats.map(([cat, v], i) => (
             <View key={cat} style={styles.catRow}>
               <View style={[styles.swatch, { backgroundColor: STACK[i % STACK.length] }]} />
@@ -163,12 +172,21 @@ export default function MoneyTab() {
       {/* Activity */}
       <Section title="Recent activity" action="See all" onAction={() => go('/activity')}>
         <Card padded={false} style={{ paddingHorizontal: 16 }}>
-          {(dash.recent_transactions as any[]).slice(0, 5).map((t, i) => (
-            <View key={t.id || i}>
-              {i > 0 && <Divider inset={54} />}
-              <TxnRow txn={t} />
-            </View>
-          ))}
+          {(dash.recent_transactions as any[]).length === 0 ? (
+            <Row
+              left={<IconMark icon="inbox" tint="activity" />}
+              title="No transactions yet"
+              subtitle={demo ? 'Add sample ones from Activity' : 'They’ll appear here once bank linking opens'}
+              subtitleLines={2}
+            />
+          ) : (
+            (dash.recent_transactions as any[]).slice(0, 5).map((t, i) => (
+              <View key={t.id || i}>
+                {i > 0 && <Divider inset={54} />}
+                <TxnRow txn={t} />
+              </View>
+            ))
+          )}
         </Card>
       </Section>
 

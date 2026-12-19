@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from ..config import settings
 from ..db import db
 from ..services import audit, payments
+from ..services.sample_data import purge_sample_data
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -39,3 +40,15 @@ async def reconcile(x_admin_key: str | None = Header(default=None)):
     """Settle payments stuck in pending (run on a schedule, e.g. every minute)."""
     _check(x_admin_key)
     return {"settled": await payments.reconcile_stale()}
+
+
+@router.post("/sample-data/purge")
+async def purge_samples(apply: bool = False, untagged_signup_rows: bool = False, x_admin_key: str | None = Header(default=None)):
+    """Remove seeded sample transactions, debts and savings goals from a database that has left demo mode.
+
+    A dry run unless apply=true. untagged_signup_rows=true also covers accounts seeded before sample rows were flagged."""
+    _check(x_admin_key)
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="Demo mode is on, and sample data belongs there. Nothing was removed.")
+    counts = await purge_sample_data(apply=apply, untagged_signup_rows=untagged_signup_rows)
+    return {"applied": apply, "removed" if apply else "would_remove": counts}

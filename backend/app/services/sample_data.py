@@ -6,8 +6,19 @@ from ..db import db
 from ..models import TransactionCategory
 
 
+# Every seeded row carries this flag, so invented money can always be told apart from real money
+# (and removed with purge_sample_data if a database is ever moved out of demo mode).
+SAMPLE = {"sample": True}
+SEEDED_COLLECTIONS = ("transactions", "debts", "savings_goals")
+# Rows seeded before the flag existed were all written in the same instant as the account itself.
+SIGNUP_SEED_WINDOW = timedelta(seconds=5)
+
+
 async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: bool = True):
-    """Generate demo transactions (and, for new users, sample debts + a savings goal)."""
+    """Generate demo transactions (and, for new users, sample debts + a savings goal).
+
+    Demo mode only: every caller checks settings.demo_mode first, so real accounts never get these.
+    Everything inserted is flagged "sample": True."""
     base_date = datetime.utcnow()
     transactions = []
 
@@ -24,6 +35,7 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
             "is_recurring": recurring,
             "is_subscription": category == TransactionCategory.SUBSCRIPTION,
             "created_at": datetime.utcnow(),
+            **SAMPLE,
         })
 
     # Everyday spending: (category, merchants, amount range, chance per day)
@@ -83,7 +95,8 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
             "interest_rate": 12,    # LOW interest
             "emi_amount": 2000,
             "remaining_tenure": 8,
-            "created_at": datetime.utcnow()
+            "created_at": datetime.utcnow(),
+            **SAMPLE,
         },
         {
             "id": str(uuid.uuid4()),
@@ -95,7 +108,8 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
             "interest_rate": 36,    # HIGHEST interest
             "emi_amount": 5000,
             "remaining_tenure": 15,
-            "created_at": datetime.utcnow()
+            "created_at": datetime.utcnow(),
+            **SAMPLE,
         },
         {
             "id": str(uuid.uuid4()),
@@ -107,7 +121,8 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
             "interest_rate": 14,    # MEDIUM interest
             "emi_amount": 8500,
             "remaining_tenure": 20,
-            "created_at": datetime.utcnow()
+            "created_at": datetime.utcnow(),
+            **SAMPLE,
         },
         {
             "id": str(uuid.uuid4()),
@@ -119,7 +134,8 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
             "interest_rate": 0,     # NO interest (0%)
             "emi_amount": 8000,
             "remaining_tenure": 6,
-            "created_at": datetime.utcnow()
+            "created_at": datetime.utcnow(),
+            **SAMPLE,
         }
     ]
     await db.debts.insert_many(sample_debts)
@@ -133,8 +149,40 @@ async def generate_sample_data(user_id: str, days: int = 60, with_portfolio: boo
         "current_amount": 75000,
         "monthly_contribution": 10000,
         "target_date": datetime.utcnow() + timedelta(days=365),
-        "created_at": datetime.utcnow()
+        "created_at": datetime.utcnow(),
+        **SAMPLE,
     }
     await db.savings_goals.insert_one(sample_goal)
     
     return {"transactions": len(transactions), "debts": len(sample_debts), "goals": 1}
+
+
+async def purge_sample_data(apply: bool = False, untagged_signup_rows: bool = False) -> dict:
+    """Count (and, with apply, delete) seeded sample rows. For a database that has left demo mode.
+
+    Flagged rows are always included. untagged_signup_rows also takes rows without the flag that were
+    written within seconds of their account's creation: that is what sign-up seeding looked like before
+    rows were flagged, when the person was still on the sign-up screens. It is a match on timing, not a
+    marker, so run it without apply first and check the counts."""
+    counts = {name: 0 for name in SEEDED_COLLECTIONS}
+
+    async def remove(name: str, query: dict):
+        if apply:
+            counts[name] += (await db[name].delete_many(query)).deleted_count
+        else:
+            counts[name] += await db[name].count_documents(query)
+
+    for name in SEEDED_COLLECTIONS:
+        await remove(name, dict(SAMPLE))
+    if untagged_signup_rows:
+        for user in await db.users.find({}, {"id": 1, "created_at": 1}).to_list(None):
+            created = user.get("created_at")
+            if not isinstance(created, datetime):
+                continue
+            for name in SEEDED_COLLECTIONS:
+                await remove(name, {
+                    "user_id": user["id"],
+                    "sample": {"$exists": False},
+                    "created_at": {"$gte": created, "$lte": created + SIGNUP_SEED_WINDOW},
+                })
+    return counts

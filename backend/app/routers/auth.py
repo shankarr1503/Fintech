@@ -118,8 +118,10 @@ async def verify_otp(request: OTPVerify, http: Request):
     if not user:
         user = User(phone=request.phone).model_dump()
         await db.users.insert_one(dict(user))
-        # New players get a demo world to explore.
-        await generate_sample_data(user["id"])
+        if settings.demo_mode:
+            # Demo players get a sample world to explore. A real account starts empty:
+            # invented transactions, debts or savings must never sit next to someone's real money.
+            await generate_sample_data(user["id"])
 
     if needs_consent:
         consent = {"terms": TERMS_VERSION, "privacy": TERMS_VERSION, "age_18_plus": True, "at": datetime.utcnow().isoformat()}

@@ -1,11 +1,13 @@
 """Regression tests for the issues found in the codebase review."""
 import json
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.db import db
 from app.main import app
+from app.services.sample_data import SEEDED_COLLECTIONS
 from tests.test_security import auth, otp_login, run
 
 
@@ -258,3 +260,172 @@ def test_erasure_leaves_no_phone_keyed_records(client):
     run(privacy.erase(uid))
     assert run(db.otp_codes.find_one({"phone": phone})) is None
     assert run(db.rate_limits.count_documents({"key": {"$regex": phone}})) == 0
+
+
+def sign_up(client, monkeypatch, demo_mode):
+    """A brand-new account, created with demo mode on or off; returns (user_id, auth headers)."""
+    from app.config import settings
+
+    phone = str(next(_phones))
+    # The code only comes back in the response in demo mode, so ask for it before switching.
+    code = client.post("/api/auth/send-otp", json={"phone": phone}).json()["demo_otp"]
+    monkeypatch.setattr(settings, "demo_mode", demo_mode)
+    res = client.post("/api/auth/verify-otp", json={"phone": phone, "otp": code, "accept_terms": "2026-10", "confirm_age": True})
+    assert res.status_code == 200, res.text
+    uid, headers = res.json()["user"]["id"], auth(res.json()["token"])
+    assert client.post("/api/auth/pin", json={"pin": "4826"}, headers=headers).status_code == 200
+    return uid, headers
+
+
+def test_real_accounts_start_empty(client, monkeypatch):
+    uid, h = sign_up(client, monkeypatch, demo_mode=False)
+    for collection in (db.transactions, db.debts, db.savings_goals):
+        assert run(collection.count_documents({"user_id": uid})) == 0, collection.name
+    for path in (f"/api/transactions/{uid}", f"/api/debts/{uid}", f"/api/savings/{uid}"):
+        assert client.get(path, headers=h).json() == [], path
+
+    # The screens a new user lands on still load, showing zeros instead of invented money.
+    dash = client.get(f"/api/dashboard/{uid}", headers=h)
+    assert dash.status_code == 200
+    dash = dash.json()
+    assert dash["income"] == 0 and dash["recent_transactions"] == [] and dash["category_breakdown"] == {}
+    assert dash["spending"] == {"this_month": 0, "last_month": 0, "change_percentage": 0, "remaining_balance": 0}
+    assert dash["debts"] == {"total": 0, "monthly_emi": 0, "count": 0}
+    assert dash["savings"] == {"total_saved": 0, "total_target": 0, "progress": 0, "goals_count": 0}
+    # No advice about spending habits when there is no spending to base it on.
+    assert dash["recommended_action"] is None
+    summary = client.get(f"/api/analytics/summary/{uid}", headers=h).json()
+    assert summary["this_month_spending"] == 0 and summary["total_income"] == 0 and summary["transaction_count"] == 0
+    profile = client.get(f"/api/game/profile/{uid}", headers=h)
+    assert profile.status_code == 200
+    assert profile.json()["xp"] == 0 and profile.json()["coins"] == 0 and len(profile.json()["quests"]) == 3
+    analysis = client.get(f"/api/debts/analysis/{uid}", headers=h).json()
+    assert analysis["total_debt"] == 0 and analysis["avalanche_analysis"] is None
+    assert client.get(f"/api/analytics/insights/{uid}", headers=h).json() == []
+    assert client.get(f"/api/analytics/expense-reduction/{uid}", headers=h).json() == []
+    # Nothing left over to save from, so no savings plans (the Goals screen hides the section).
+    assert client.get(f"/api/savings/suggestions/{uid}", headers=h).json() == []
+
+
+def test_advice_starts_once_there_is_something_to_go_on(client, monkeypatch):
+    uid, h = sign_up(client, monkeypatch, demo_mode=False)
+    now = datetime.utcnow().isoformat()
+    spend = {"user_id": uid, "date": now, "amount": 450, "type": "debit", "merchant": "Cafe", "category": "food"}
+    assert client.post("/api/transactions", json=spend, headers=h).status_code == 200
+    assert client.get(f"/api/dashboard/{uid}", headers=h).json()["recommended_action"]["type"] == "expense"
+    # Spending more than came in leaves nothing to save: still no plans of zero rupees.
+    assert client.get(f"/api/savings/suggestions/{uid}", headers=h).json() == []
+
+    pay = {"user_id": uid, "date": now, "amount": 40000, "type": "credit", "merchant": "Employer", "category": "salary"}
+    assert client.post("/api/transactions", json=pay, headers=h).status_code == 200
+    assert client.get(f"/api/dashboard/{uid}", headers=h).json()["recommended_action"]["type"] == "savings"
+    plans = client.get(f"/api/savings/suggestions/{uid}", headers=h).json()
+    assert [p["type"] for p in plans] == ["safe", "moderate", "aggressive"] and all(p["amount"] > 0 for p in plans)
+
+
+def test_demo_accounts_still_get_sample_data(client, monkeypatch):
+    uid, h = sign_up(client, monkeypatch, demo_mode=True)
+    assert run(db.transactions.count_documents({"user_id": uid})) > 0
+    assert run(db.debts.count_documents({"user_id": uid})) == 4
+    assert run(db.savings_goals.count_documents({"user_id": uid})) == 1
+    assert client.get(f"/api/dashboard/{uid}", headers=h).json()["debts"]["count"] == 4
+
+    # Every invented row says so, including ones added later by the demo sync, and the API passes it on.
+    assert client.post(f"/api/transactions/mock-sync/{uid}", headers=h).status_code == 200
+    for name in SEEDED_COLLECTIONS:
+        assert run(db[name].count_documents({"user_id": uid, "sample": {"$ne": True}})) == 0, name
+    assert all(d["sample"] is True for d in client.get(f"/api/debts/{uid}", headers=h).json())
+
+
+def test_sample_data_is_not_added_on_a_later_sign_in(client, monkeypatch):
+    from app.config import settings
+
+    uid, _ = sign_up(client, monkeypatch, demo_mode=False)
+    phone = run(db.users.find_one({"id": uid}))["phone"]
+    # Even if the server is later run in demo mode, an existing account isn't filled with samples.
+    monkeypatch.setattr(settings, "demo_mode", True)
+    again, _ = otp_login(client, phone)
+    assert again.get("mfa_required") is True
+    assert run(db.transactions.count_documents({"user_id": uid})) == 0
+    assert run(db.debts.count_documents({"user_id": uid})) == 0
+
+
+ADMIN = {"X-Admin-Key": "test-admin-key"}
+PURGE = "/api/admin/sample-data/purge"
+
+
+@pytest.fixture
+def other_rows_kept():
+    """The purge covers the whole database: afterwards, put back what it took from other tests' accounts."""
+    before = {name: run(db[name].find({}).to_list(None)) for name in SEEDED_COLLECTIONS}
+    yield
+    for name, rows in before.items():
+        left = {r["_id"] for r in run(db[name].find({}, {"_id": 1}).to_list(None))}
+        gone = [r for r in rows if r["_id"] not in left]
+        if gone:
+            run(db[name].insert_many(gone))
+
+
+def add_own_rows(client, uid, h):
+    """What a person enters themselves: a debt, a goal and a transaction."""
+    debt = {"user_id": uid, "name": "Bike loan", "type": "personal_loan", "principal": 60000, "outstanding": 42000,
+            "interest_rate": 11, "emi_amount": 3000, "remaining_tenure": 16}
+    goal = {"user_id": uid, "name": "Trip", "target_amount": 30000}
+    txn = {"user_id": uid, "date": datetime.utcnow().isoformat(), "amount": 320, "type": "debit", "merchant": "Chai stall", "category": "food"}
+    for path, body in (("/api/debts", debt), ("/api/savings", goal), ("/api/transactions", txn)):
+        assert client.post(path, json=body, headers=h).status_code == 200, path
+
+
+def rows(uid):
+    return {name: run(db[name].count_documents({"user_id": uid})) for name in SEEDED_COLLECTIONS}
+
+
+def test_sample_rows_can_be_purged_once_demo_mode_is_off(client, monkeypatch, other_rows_kept):
+    from app.config import settings
+
+    uid, h = sign_up(client, monkeypatch, demo_mode=True)
+    add_own_rows(client, uid, h)
+    seeded = rows(uid)
+
+    # Needs the admin key, and does nothing while the server is a demo.
+    assert client.post(PURGE, params={"apply": True}).status_code == 401
+    assert client.post(PURGE, params={"apply": True}, headers=ADMIN).status_code == 409
+    assert rows(uid) == seeded
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    dry = client.post(PURGE, headers=ADMIN).json()
+    assert dry["applied"] is False and rows(uid) == seeded
+    assert all(dry["would_remove"][name] >= seeded[name] - 1 for name in SEEDED_COLLECTIONS)
+
+    done = client.post(PURGE, params={"apply": True}, headers=ADMIN).json()
+    assert done == {"applied": True, "removed": dry["would_remove"]}
+    # Only what the person entered is left, and the screens now show just that.
+    assert rows(uid) == {"transactions": 1, "debts": 1, "savings_goals": 1}
+    assert run(db.transactions.count_documents({"sample": True})) == 0
+    assert [d["name"] for d in client.get(f"/api/debts/{uid}", headers=h).json()] == ["Bike loan"]
+    assert [g["name"] for g in client.get(f"/api/savings/{uid}", headers=h).json()] == ["Trip"]
+    assert client.get(f"/api/dashboard/{uid}", headers=h).json()["debts"] == {"total": 42000, "monthly_emi": 3000, "count": 1}
+
+
+def test_purge_can_reach_accounts_seeded_before_rows_were_flagged(client, monkeypatch, other_rows_kept):
+    from app.config import settings
+
+    uid, h = sign_up(client, monkeypatch, demo_mode=True)
+    # An account from before the flag: seeded in the same instant it was created, rows unmarked.
+    joined = datetime.utcnow() - timedelta(days=40)
+    run(db.users.update_one({"id": uid}, {"$set": {"created_at": joined}}))
+    for name in SEEDED_COLLECTIONS:
+        run(db[name].update_many({"user_id": uid}, {"$unset": {"sample": ""}, "$set": {"created_at": joined + timedelta(milliseconds=40)}}))
+    add_own_rows(client, uid, h)  # entered today, long after sign-up
+    seeded = rows(uid)
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    # Unmarked rows are left alone unless asked for.
+    client.post(PURGE, params={"apply": True}, headers=ADMIN)
+    assert rows(uid) == seeded
+
+    dry = client.post(PURGE, params={"untagged_signup_rows": True}, headers=ADMIN).json()["would_remove"]
+    assert rows(uid) == seeded and all(dry[name] >= seeded[name] - 1 for name in SEEDED_COLLECTIONS)
+    client.post(PURGE, params={"apply": True, "untagged_signup_rows": True}, headers=ADMIN)
+    assert rows(uid) == {"transactions": 1, "debts": 1, "savings_goals": 1}
+    assert [d["name"] for d in client.get(f"/api/debts/{uid}", headers=h).json()] == ["Bike loan"]

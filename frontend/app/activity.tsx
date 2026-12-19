@@ -99,7 +99,7 @@ export default function Activity() {
       {loading ? (
         <SkeletonScreen />
       ) : groups.length === 0 ? (
-        <Empty icon="inbox" title="Nothing here yet" body={filter === 'all' ? 'Link a bank or sync to see your transactions.' : `No ${nameOf(filter).toLowerCase()} spends in this period.`} />
+        <Empty icon="inbox" title="Nothing here yet" body={filter === 'all' ? (demo ? 'Link a bank or sync to see your transactions.' : 'Your transactions will appear here once bank linking opens.') : `No ${nameOf(filter).toLowerCase()} spends in this period.`} />
       ) : (
         groups.map((g) => (
           <View key={g.day} style={{ marginTop: 24 }}>
