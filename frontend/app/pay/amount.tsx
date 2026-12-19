@@ -3,7 +3,7 @@ import { Animated, Pressable, StyleSheet, Text, TextInput, View } from 'react-na
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { errorMessage, getUPIHistory, getUPILinkedAccounts, isStepUpExpired, paymentByKey, requestMoneyUPI, sendMoneyUPI, verifyPin } from '../../src/services/api';
+import { errorMessage, getUPIHistory, getUPILinkedAccounts, isStepUpExpired, paymentByKey, requestMoneyUPI, sendMoneyUPI, verifyPin, wasRefused } from '../../src/services/api';
 import { useOnline } from '../../src/ui/OfflineBanner';
 import { PinPad } from '../../src/ui/PinPad';
 import { MAX_PAYMENT, MIN_PAYMENT, setReceipt } from '../../src/services/receipt';
@@ -24,12 +24,23 @@ const SAME_PAYMENT_RUNNING = 'This payment is still being processed';
 // A different payment holds the user's lock. The opening words, so a server still on the older
 // "Another payment is still being processed" wording is read the same way.
 const OTHER_PAYMENT_RUNNING = 'Another payment is ';
+// The server's own 503: the bank's UPI was down and the payment was failed before the answer was sent
+// (UNAVAILABLE in backend/app/services/payments.py, pinned by its tests). A 503 from a proxy in front
+// of the server has no `detail` of ours and says nothing about the payment.
+const RAIL_DOWN = "You haven't been charged";
+
+/** Did the server turn this payment away, so that nothing was sent? Only then may the app say so: a 4xx,
+ * or the 503 above (see `wasRefused`). Anything else (no answer, 500, 502, 504, a proxy's 503, an answer
+ * that can't be read) may come after the payment reached the bank, so its outcome is unknown until the
+ * server is asked. */
+const refused = (e: any) => wasRefused(e, RAIL_DOWN);
 
 const newKey = () => `pay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'];
 
-/** Ask the server about a payment by key a few times. Null while that's still unknown: unreachable, or a 404
- * that may come before the delayed original request, so a miss here doesn't prove nothing was sent. */
+/** Ask the server about a payment by key a few times. Null while that's still unknown: unreachable, an
+ * answer that can't be read, or a 404 that may come before the delayed original request, so a miss here
+ * doesn't prove nothing was sent. */
 async function lookupPayment(key: string) {
   for (const wait of [0, 1500, 3000, 5000]) {
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
@@ -169,14 +180,16 @@ export default function AmountScreen() {
       } catch (e: any) {
         const status = e?.response?.status;
         const detail = errorMessage(e);
-        if (!e?.response) {
-          // Timed out or connection dropped: ask the server whether it got the payment before saying anything.
+        if (!refused(e)) {
+          // Timed out, connection dropped, or an error from the server or a proxy on the way (500, 502,
+          // 504, ...) that doesn't say what became of the payment: it may have reached the bank. Ask the
+          // server whether it has the payment before saying anything.
           const known = await lookupPayment(key);
           // Still unknown (unreachable, or not seen yet while the original request may be on its way):
           // the receipt keeps checking by idempotency key and tells them not to pay again.
           if (!known) finish({ status: 'unknown', amount: value, transaction_id: '' }, key);
-          // Received but not finished yet: the receipt looks the transaction up by idempotency key. The
-          // server may still refuse it (it reserves the key before it waits behind another payment of
+          // Received, but no payment stored yet: the receipt looks the transaction up by idempotency key.
+          // The server may still refuse it (it reserves the key before it waits behind another payment of
           // theirs) and release the key; the receipt then says it wasn't sent instead of waiting on.
           else if (known.status === 'processing') finish({ status: 'pending', amount: value, transaction_id: '', reason: 'Waiting for the bank to confirm' }, key);
           else finish(known, key);
@@ -222,6 +235,7 @@ export default function AmountScreen() {
             { text: 'Complete KYC', onPress: () => router.push('/kyc') },
           ]);
         } else {
+          // Refused (see `refused`), so nothing was sent. The 503 says so in its own words.
           Alert.alert('Payment not sent', `${detail}${status === 503 ? '' : '\n\nNo money has left your account.'}`);
         }
       } finally {

@@ -2,7 +2,8 @@ import type { Reward } from '../game/GameContext';
 
 /** The last completed payment, handed from the amount screen to the success screen. */
 export type Receipt = {
-  /** `unknown`: the connection dropped and we couldn't yet tell whether the server received the payment. */
+  /** `unknown`: no clear answer came back (the connection dropped, or the server or a proxy answered with
+   * an error) and we couldn't yet tell whether the server has the payment. */
   status: 'success' | 'pending' | 'failed' | 'on_hold' | 'unknown';
   reason?: string | null;
   txnId: string;

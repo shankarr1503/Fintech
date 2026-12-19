@@ -310,7 +310,14 @@ def test_no_sample_data_outside_demo_mode(client, user, monkeypatch):
     assert client.post("/api/rewards/redeem", json={"user_id": uid, "deal_id": "v_shop_50"}).status_code == 503
     assert client.get(f"/api/investments/portfolio/{uid}").status_code == 503
     assert client.post("/api/aa/initiate-consent", json={"user_id": uid}).status_code == 503
-    assert client.post("/api/bills/pay", json={"user_id": uid, "bill_id": "bill_insurance"}).status_code == 503
+    closed = client.post("/api/bills/pay", json={"user_id": uid, "bill_id": "bill_insurance"})
+    # The app says "you haven't been charged" for a 503 only if it opens with these words (bills.tsx):
+    # a 503 from a proxy in front of the API says nothing about what was recorded.
+    assert closed.status_code == 503 and closed.json()["detail"].startswith("Bill payments open once")
+    # And it is true of this one: nothing was recorded, so the bill can still be paid once that opens.
+    monkeypatch.setattr(settings, "demo_mode", True)
+    assert next(b for b in client.get(f"/api/bills/{uid}").json() if b["id"] == "bill_insurance")["status"] != "paid"
+    monkeypatch.setattr(settings, "demo_mode", False)
     assert client.post("/api/credit-cards/pay-bill", json={"card_bank": "HDFC", "amount": 1000}).status_code == 503
     eligibility = client.get(f"/api/loans/eligibility/{uid}").json()["eligible_loan_types"]
     assert all(t["collateral_value"] == 0 for t in eligibility)

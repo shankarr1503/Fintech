@@ -111,7 +111,14 @@ async def send_money_upi(body: SendMoney, request: Request, response: Response, 
         # Not a refusal: something broke mid-payment. Don't leave the key "processing" for 24h.
         await payments.idempotency_crashed(uid, idempotency_key)
         raise
-    await payments.idempotency_finish(uid, idempotency_key, result)
+    try:
+        await payments.idempotency_finish(uid, idempotency_key, result)
+    except Exception:
+        # The payment is stored and `result` is what became of it; only the copy of this answer on the
+        # key's record could not be written. That is no reason to answer 500 for a payment that may be
+        # paid: the record stays "processing", and a "processing" record answers with its payment as it
+        # stands (payments.idempotency_answer), so a retry and the app's check by key still get it.
+        logger.exception("Could not store the answer for payment %s on its idempotency key", result["transaction_id"])
     if result["status"] in ("pending", "on_hold"):
         response.status_code = 202
     return result
@@ -146,6 +153,10 @@ async def _send(uid: str, amount: float, recipient: str, note: str, body: "SendM
         "id": txn_id, "user_id": uid, "type": "upi_send", "amount": amount, "recipient": recipient, "note": note,
         "source_account": body.source_account, "status": "pending", "coins_earned": 0, "timestamp": now, "updated_at": now,
     }
+    if idempotency_key:
+        # The payment knows its key from the moment it exists, so the key can't be released from under
+        # it if the request breaks before the two are linked (payments.payment_for_key).
+        txn["idempotency_key"] = idempotency_key
 
     check = await aml.evaluate(user, amount, recipient)
     if check["outcome"] != "allow":
@@ -167,8 +178,11 @@ async def _send(uid: str, amount: float, recipient: str, note: str, body: "SendM
     try:
         return await payments.dispatch(txn)
     except payments.RailUnavailable:
-        await payments.settle(txn_id, "failed", "UPI was unavailable at the bank. You haven't been charged.", source="rail_unavailable")
-        raise HTTPException(status_code=503, detail=payments.UNAVAILABLE)
+        if await payments.settle(txn_id, "failed", "UPI was unavailable at the bank. You haven't been charged.", source="rail_unavailable"):
+            raise HTTPException(status_code=503, detail=payments.UNAVAILABLE)
+        # It was no longer pending: something settled it (a webhook, reconciliation), so the rail did
+        # have it. Say what it became; "you haven't been charged" would be a guess.
+        return await payments.stored(txn_id)
 
 
 @router.get("/upi/transactions/{txn_id}")
@@ -187,13 +201,23 @@ async def payment_status(txn_id: str, request: Request):
 
 @router.get("/upi/idempotency/{key}")
 async def payment_by_key(key: str, request: Request):
-    """After a network timeout the app asks here instead of paying again."""
-    row = await db.idempotency.find_one({"user_id": current_user(request), "key": key})
-    if not row:
-        raise HTTPException(status_code=404, detail="No payment was received with this key")
-    if row["state"] == "processing":
-        return {"status": "processing"}
-    return row["response"]
+    """When a payment got no clear answer (a timeout, a server or proxy error) the app asks here instead of paying again."""
+    uid = current_user(request)
+    row = await db.idempotency.find_one({"user_id": uid, "key": key})
+    if row:
+        # "processing" only while there is nothing to report: the request is running and has not stored
+        # a payment yet (or, for a record an older version finished without a response, we can't tell).
+        # The app keeps asking. Once a payment is stored it is the answer, whatever became of the
+        # request: the app then has the payment's id and follows it by that.
+        return await payments.idempotency_answer(row) or {"status": "processing"}
+    # No record of the key: never received, released, or expired (records are kept for 24 hours). A
+    # payment that is pending, on hold or paid still answers for its key, so a 404 here means there is
+    # no such payment. The app's receipt says "not sent" on the strength of it, and of these words: it
+    # does not take a 404 from a proxy for this one (pay/success.tsx).
+    txn = await payments.payment_for_key(uid, key)
+    if not txn:
+        raise HTTPException(status_code=404, detail=payments.NO_PAYMENT_FOR_KEY)
+    return payments.as_response(txn)
 
 
 @router.post("/upi/request-money")

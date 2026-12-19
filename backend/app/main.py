@@ -59,6 +59,8 @@ async def lifespan(_app: FastAPI):
     await db.game_claims.create_index("expires_at", expireAfterSeconds=0)
     await db.upi_transactions.create_index([("user_id", 1), ("timestamp", -1)])
     await db.upi_transactions.create_index("rail_ref")
+    # A payment is looked up by the key it was made with when the key's own record can't answer.
+    await db.upi_transactions.create_index([("user_id", 1), ("idempotency_key", 1)])
     await db.audit_logs.create_index([("user_id", 1), ("seq", -1)])
     yield
     client.close()

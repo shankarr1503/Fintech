@@ -153,10 +153,15 @@ async def user_lock(user_id: str) -> AsyncIterator[None]:
 
 # ---------------------------------------------------------------- idempotency
 
-# An earlier request with the same key is still running. The app matches this exact sentence
+# An earlier request with the same key is still running and has not stored a payment yet (once it has,
+# a retry is answered with that payment: idempotency_answer). The app matches this exact sentence
 # (pay/amount.tsx) and then waits for that payment by key instead of paying again, so no other refusal
 # may contain it or its "still being processed".
 IN_PROGRESS = "This payment is still being processed"
+# Nothing is pending, on hold or paid for this key (GET /upi/idempotency/{key}, a 404). The app's receipt
+# says "not sent, no money left your account" on these words and on nothing less (pay/success.tsx): a 404
+# from anything in front of the API says nothing about the payment.
+NO_PAYMENT_FOR_KEY = "No payment was received with this key"
 
 
 def body_hash(body: Dict[str, Any]) -> str:
@@ -164,7 +169,8 @@ def body_hash(body: Dict[str, Any]) -> str:
 
 
 async def idempotency_begin(user_id: str, key: Optional[str], fingerprint: str) -> Optional[Dict[str, Any]]:
-    """Reserve `key`. Returns the stored response if this request was already completed."""
+    """Reserve `key`. Returns the answer of an earlier request with this key, if it has one: its stored
+    response, or the payment it stored (idempotency_answer). Refuses with IN_PROGRESS while it has none."""
     if not key:
         return None
     if not 8 <= len(key) <= 64:
@@ -179,9 +185,51 @@ async def idempotency_begin(user_id: str, key: Optional[str], fingerprint: str) 
         prior = await db.idempotency.find_one({"user_id": user_id, "key": key})
         if prior["fingerprint"] != fingerprint:
             raise HTTPException(status_code=409, detail="This Idempotency-Key was already used for a different payment")
-        if prior["state"] == "processing":
+        answer = await idempotency_answer(prior)
+        if answer is None:
             raise HTTPException(status_code=409, detail=IN_PROGRESS)
-        return {**prior["response"], "replayed": True}
+        return {**answer, "replayed": True}
+
+
+async def idempotency_answer(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a key's record answers with, or None while there is nothing to answer with yet.
+
+    A finished record holds the response that was sent.
+
+    A record still "processing" answers with the payment its request stored, as that payment stands
+    now. Usually that is a moment inside a running request. But a request can end without finishing
+    its record (the worker was killed mid-request, or the write that finishes the record failed), and
+    the record then stays "processing" until it expires. The payment must not be hidden behind it: the
+    app would wait for a bank that has long answered, and never learn the payment's id to follow it by.
+    Until a payment is stored there is nothing to report, and the request is still on its way to one
+    or to a refusal.
+
+    Earlier versions could finish a record with no response (a webhook had settled the payment before
+    the request did): that one answers with the payment as it stands too. If no payment can be found,
+    "we don't know yet" is the only true answer, so it reads as still processing rather than as an
+    error or as "nothing was sent"."""
+    if row["state"] != "processing" and row.get("response"):
+        return row["response"]
+    txn = await _payment_of(row)
+    return as_response(txn) if txn else None
+
+
+async def payment_for_key(user_id: str, key: str) -> Optional[Dict[str, Any]]:
+    """The payment made with this key that is pending, on hold or paid, if there is one.
+
+    A payment carries its key from the moment it is stored (routers/upi.py), so it can be found
+    without the key's record. Failed payments are left out: after a bank outage the key is released
+    and the app tries again with it, so a failed payment with this key may belong to an earlier try."""
+    return await db.upi_transactions.find_one(
+        {"user_id": user_id, "idempotency_key": key, "status": {"$ne": "failed"}}, sort=[("timestamp", -1)],
+    )
+
+
+async def _payment_of(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The payment this key's request stored: the one noted on the record (idempotency_attach), or,
+    if the request broke before it could be noted, the one that carries the key."""
+    txn = await db.upi_transactions.find_one({"id": row["txn_id"]}) if row.get("txn_id") else None
+    return txn or await payment_for_key(row["user_id"], row["key"])
 
 
 async def idempotency_finish(user_id: str, key: Optional[str], response: Dict[str, Any]):
@@ -190,33 +238,46 @@ async def idempotency_finish(user_id: str, key: Optional[str], response: Dict[st
 
 
 async def idempotency_attach(user_id: str, key: Optional[str], txn_id: str):
-    """Link the key to the payment it created, so an unexpected error can't orphan it."""
+    """Note the payment on the key's record, so a decision on a held payment can update the key's answer
+    (idempotency_refresh). The payment is found without this (_payment_of), so failing here can't orphan it."""
     if key:
         await db.idempotency.update_one({"user_id": user_id, "key": key}, {"$set": {"txn_id": txn_id}})
 
 
-async def idempotency_crashed(user_id: str, key: Optional[str]):
-    """After an unexpected error: answer retries with the payment if one was created, else free the key."""
+async def _let_go(user_id: str, key: Optional[str], free_if_failed: bool):
+    """End a request that did not finish normally. Its key is released only if no payment is pending, on
+    hold or paid for it; otherwise the key is finished with that payment, so retries and the app's
+    follow-up check get it instead of "no payment with this key"."""
     if not key:
         return
-    prior = await db.idempotency.find_one({"user_id": user_id, "key": key, "state": "processing"})
-    if not prior:
+    row = await db.idempotency.find_one({"user_id": user_id, "key": key, "state": "processing"})
+    if not row:
         return
-    txn = await db.upi_transactions.find_one({"id": prior["txn_id"]}) if prior.get("txn_id") else None
-    if txn:
-        await idempotency_finish(user_id, key, {**public(txn), "reward": {}})
+    txn = await _payment_of(row)
+    if txn and not (free_if_failed and txn["status"] == "failed"):
+        await db.idempotency.update_one(
+            {"user_id": user_id, "key": key, "state": "processing"},
+            {"$set": {"state": "done", "response": as_response(txn), "txn_id": txn["id"]}},
+        )
     else:
-        await idempotency_abort(user_id, key)
+        await db.idempotency.delete_one({"user_id": user_id, "key": key, "state": "processing"})
+
+
+async def idempotency_crashed(user_id: str, key: Optional[str]):
+    """After an unexpected error: answer retries with the payment if one was stored, else free the key."""
+    await _let_go(user_id, key, free_if_failed=False)
 
 
 async def idempotency_abort(user_id: str, key: Optional[str]):
-    """Release the key so the client can retry, e.g. after the rail was down.
+    """Release the key of a refused request so the client can retry, e.g. after the rail was down.
 
-    Only for a request that left no payment pending or paid. The app's receipt relies on that: a key that
-    answered "processing" (it is reserved before the wait for the user's lock) and then 404 is shown as
-    "not sent, no money left your account" (pay/success.tsx)."""
-    if key:
-        await db.idempotency.delete_one({"user_id": user_id, "key": key, "state": "processing"})
+    A key is never released while a payment is pending, on hold or paid for it: if the request stored
+    one after all, the key is finished with that payment instead (_let_go). A payment that failed
+    because the rail was down doesn't hold the key: no money moved, and the app retries with the same
+    key. The app's receipt relies on this: a key that answered "processing" (it is reserved before the
+    wait for the user's lock) and then 404 is shown as "not sent, no money left your account"
+    (pay/success.tsx)."""
+    await _let_go(user_id, key, free_if_failed=True)
 
 
 async def idempotency_refresh(user_id: str, txn_id: str, response: Dict[str, Any]):
@@ -242,8 +303,21 @@ def public(txn: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def as_response(txn: Dict[str, Any]) -> Dict[str, Any]:
+    """A stored payment in the shape of a payment response. No reward: whoever settled it reported that."""
+    return {**public(txn), "reward": {}}
+
+
+async def stored(txn_id: str) -> Dict[str, Any]:
+    """The payment as it stands now, for a caller that found it already settled by something else."""
+    return as_response(await db.upi_transactions.find_one({"id": txn_id}))
+
+
 async def settle(txn_id: str, status: str, reason: str = "", source: str = "rail") -> Optional[Dict[str, Any]]:
-    """Move a pending payment to success/failed exactly once and apply side effects. Returns None if already final."""
+    """Move a pending payment to success/failed exactly once and apply side effects.
+
+    Returns None if it is no longer pending: a webhook or reconciliation got there first. A caller that
+    goes on to answer for the payment must then report what is stored (`stored`), never its own result."""
     assert status in ("success", "failed")
     now = datetime.utcnow()
     txn = await db.upi_transactions.find_one_and_update(
@@ -271,6 +345,17 @@ async def settle(txn_id: str, status: str, reason: str = "", source: str = "rail
     return {**public(txn), "reward": reward}
 
 
+async def _waiting(txn_id: str) -> Optional[Dict[str, Any]]:
+    """The rail gave no final answer: note on the payment that it is waiting for the bank, and return
+    it as the response. Only if it is still pending. None if something has settled it meanwhile (a
+    webhook can arrive before the rail call returns or times out): its status and reason are then the
+    bank's final word, which must be reported and never written over."""
+    txn = await db.upi_transactions.find_one_and_update(
+        {"id": txn_id, "status": "pending"}, {"$set": {"reason": WAITING}}, return_document=True,
+    )
+    return as_response(txn) if txn else None
+
+
 async def dispatch(txn: Dict[str, Any]) -> Dict[str, Any]:
     """Send a stored `pending` payment to the rail and apply its answer. The one road to the bank,
     for a payment the user has just made and for a held one that compliance released.
@@ -288,19 +373,18 @@ async def dispatch(txn: Dict[str, Any]) -> Dict[str, Any]:
     except RailTimeout:
         breaker.failure()
         # Money may or may not have moved: keep it pending and let the webhook / reconciliation decide.
-        await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"reason": WAITING}})
-        return {**public({**txn, "reason": WAITING}), "reward": {}}
+        return await _waiting(txn_id) or await stored(txn_id)
 
     await db.upi_transactions.update_one({"id": txn_id}, {"$set": {"rail_ref": answer["rail_ref"]}})
-    txn["rail_ref"] = answer["rail_ref"]
     if answer["status"] == "pending":
+        waiting = await _waiting(txn_id)
+        if not waiting:
+            # The bank's final answer overtook this one: report it, and don't tell the user to wait.
+            return await stored(txn_id)
         await notify.send(uid, "debit", "Payment pending", f"₹{amount:,.0f} to {recipient} is waiting for the bank to confirm.", {"txn_id": txn_id})
-        return {**public({**txn, "reason": WAITING}), "reward": {}}
-    settled = await settle(txn_id, answer["status"], answer.get("reason", ""))
-    if settled is None:
-        # A webhook settled it between the rail's answer and ours; report what it decided.
-        settled = {**public(await db.upi_transactions.find_one({"id": txn_id})), "reward": {}}
-    return settled
+        return waiting
+    # None: a webhook settled it between the rail's answer and ours; report what it decided.
+    return await settle(txn_id, answer["status"], answer.get("reason", "")) or await stored(txn_id)
 
 
 # ---------------------------------------------------------------- compliance decisions on held payments
@@ -313,10 +397,6 @@ async def _back_on_hold(txn_id: str) -> Optional[Dict[str, Any]]:
         {"id": txn_id, "status": "pending"},
         {"$set": {"status": "on_hold", "reason": HELD, "updated_at": datetime.utcnow()}, "$unset": {"sent_at": ""}},
     )
-
-
-async def _stored(txn_id: str) -> Dict[str, Any]:
-    return {**public(await db.upi_transactions.find_one({"id": txn_id})), "reward": {}}
 
 
 def _release_notice(result: Dict[str, Any]) -> str:
@@ -368,13 +448,13 @@ async def release_hold(txn_id: str) -> Optional[Dict[str, Any]]:
             await audit.record("payment_on_hold", uid, {**details, "why": "rail_unavailable"})
             raise
         # Something settled it after all (a webhook), so the rail did have it: report that state.
-        result = await _stored(txn_id)
+        result = await stored(txn_id)
     except Exception:
         # The rail was called and we don't know what it did, or its answer was being applied. Either
         # way the payment has left hold; say what is stored rather than leave the hold's old answers
         # ("no money has moved") standing.
         logger.exception("Release of %s broke after the payment was sent to the rail", txn_id)
-        result = await _stored(txn_id)
+        result = await stored(txn_id)
     try:
         # Their own notice, as the hold had: settle's "paid"/"failed" is a debit alert the user may
         # have switched off, and a timeout sends nothing.

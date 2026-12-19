@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { errorMessage, getBills, payBill } from '../src/services/api';
+import { errorMessage, getBills, payBill, wasRefused } from '../src/services/api';
 import { useGame } from '../src/game/GameContext';
 import { Coin } from '../src/game/Coin';
 import { useUserData } from '../src/game/useData';
@@ -15,12 +15,16 @@ type Bill = {
 
 const ICON: Record<string, IconName> = { rent: 'home', utility: 'zap', recharge: 'smartphone', insurance: 'shield' };
 
+// The API's own 503 (pay_bill in backend/app/routers/bills.py, pinned by its test): bill payments are
+// switched off, and it says so before anything is recorded.
+const NOT_OPEN = 'Bill payments open once';
+
 const dueText = (days: number) => (days < 0 ? `Overdue by ${-days} days` : days === 0 ? 'Due today' : days === 1 ? 'Due tomorrow' : `Due in ${days} days`);
 
 export default function Bills() {
   const { celebrate } = useGame();
   const [paying, setPaying] = useState<string | null>(null);
-  const { data, loading, refreshing, refresh, reload, userId, error } = useUserData((id) => getBills(id) as Promise<Bill[]>);
+  const { data, setData, loading, refreshing, refresh, reload, userId, error } = useUserData((id) => getBills(id) as Promise<Bill[]>);
 
   if (loading || !data)
     return (
@@ -45,7 +49,25 @@ export default function Bills() {
             celebrate(`${b.title} paid`, res.reward, res.coins_earned);
             reload();
           } catch (e) {
-            Alert.alert('Payment failed', `${errorMessage(e)}\n\nYou haven't been charged.`);
+            if (wasRefused(e, NOT_OPEN)) {
+              // Turned away before anything was recorded, so this try charged nothing. The list is
+              // reloaded all the same: "already paid" means it is behind.
+              Alert.alert('Payment failed', `${errorMessage(e)}\n\nYou haven't been charged.`);
+              reload();
+            } else {
+              // No clear answer (a timeout, a server or proxy error): the server may have recorded the
+              // bill as paid before the answer was lost. Ask it instead of guessing.
+              const latest = await (getBills(userId) as Promise<Bill[]>).catch(() => null);
+              const now = Array.isArray(latest) ? latest.find((x) => x.id === b.id) : undefined;
+              if (latest && now) setData(latest);
+              // Paid: say so and refresh the coin balance. The coins aren't quoted: no answer reported them.
+              if (now?.status === 'paid') celebrate(`${b.title} paid`);
+              else
+                Alert.alert(
+                  "We couldn't confirm this payment",
+                  "We didn't get a clear answer, so we don't know yet whether this bill was paid. Check your bills before you pay again: a bill that went through moves to “Paid this month”.",
+                );
+            }
           } finally {
             setPaying(null);
           }

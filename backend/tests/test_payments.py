@@ -5,6 +5,8 @@ import hmac
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import pytest
@@ -57,6 +59,23 @@ def webhook(client, event, ts=None, secret=SECRET):
     ts = str(ts or int(time.time()))
     sig = hmac.new(secret.encode(), ts.encode() + b"." + raw, hashlib.sha256).hexdigest()
     return client.post("/api/webhooks/upi", content=raw, headers={"X-Timestamp": ts, "X-Signature": sig, "Content-Type": "application/json"})
+
+
+@contextmanager
+def waiting_its_turn(client, uid, h, amount, key):
+    """A payment request that has reserved its key and is waiting behind another payment of the user's:
+    what a running request looks like from outside until it has stored its payment. Yields the future
+    holding its answer; on exit the other payment ends and the request goes through."""
+    run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(pay, client, uid, h, amount, key=key)
+        try:
+            while client.get(f"/api/upi/idempotency/{key}", headers=h).status_code != 200:
+                assert not request.done(), request.result().json()
+                time.sleep(0.02)
+            yield request
+        finally:
+            run(db.payment_locks.delete_many({"user_id": uid, "token": "other"}))
 
 
 def receive(client, uid, amount, sender="priya@okaxis"):
@@ -319,28 +338,31 @@ def test_payments_run_one_at_a_time_per_user(client, monkeypatch):
 def test_retry_while_the_first_request_is_running_is_told_to_wait(client):
     uid, h = new_user(client)
     key = uuid.uuid4().hex
-    assert pay(client, uid, h, 135, key=key).status_code == 200
-    # Put the key back to how it is while the first request is still inside the rail call.
-    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$set": {"state": "processing"}}))
-    retry = pay(client, uid, h, 135, key=key)
-    # The app matches this exact sentence and then follows the payment by key.
-    assert retry.status_code == 409 and retry.json()["detail"] == "This payment is still being processed"
-    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json() == {"status": "processing"}
-    # The refusal leaves the running request's key and payment alone.
-    assert run(db.idempotency.count_documents({"user_id": uid, "key": key})) == 1
+    with waiting_its_turn(client, uid, h, 135, key) as first:
+        retry = pay(client, uid, h, 135, key=key)
+        # The app matches this exact sentence and then follows the payment by key.
+        assert retry.status_code == 409 and retry.json()["detail"] == "This payment is still being processed"
+        assert client.get(f"/api/upi/idempotency/{key}", headers=h).json() == {"status": "processing"}
+        # The refusal leaves the running request's key alone, and starts no payment of its own.
+        assert run(db.idempotency.count_documents({"user_id": uid, "key": key})) == 1
+        assert run(db.upi_transactions.count_documents({"user_id": uid})) == 0
+    # The running request was not disturbed: it goes through, once, and the key then answers with it.
+    assert first.result().status_code == 200 and first.result().json()["status"] == "success"
     assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+    again = pay(client, uid, h, 135, key=key)
+    assert again.json()["transaction_id"] == first.result().json()["transaction_id"] and again.json()["replayed"] is True
 
 
 def test_busy_lock_refusal_cannot_be_read_as_this_payment_still_running(client, monkeypatch):
     """The app shows a pending receipt for one of these 409s and "nothing was sent" for the other."""
     uid, h = new_user(client)
-    monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 0.3)
-    # The same key is still running: the payment exists, and the app waits for it.
+    # The same key is still running: the request exists, and the app waits for its payment.
     key = uuid.uuid4().hex
-    assert pay(client, uid, h, 140, key=key).status_code == 200
-    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$set": {"state": "processing"}}))
-    running = pay(client, uid, h, 140, key=key).json()["detail"]
+    with waiting_its_turn(client, uid, h, 140, key) as first:
+        running = pay(client, uid, h, 140, key=key).json()["detail"]
+    assert first.result().status_code == 200
     # Another payment holds the lock: nothing exists for this key, so there is nothing to wait for.
+    monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 0.3)
     run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
     other = uuid.uuid4().hex
     locked = pay(client, uid, h, 145, to="meera@okhdfc", key=other)
@@ -360,8 +382,6 @@ def test_key_seen_as_processing_then_gone_means_nothing_was_sent(client, monkeyp
     """A request waiting behind another payment already answers "processing" by key. If the app's connection
     drops then, that is all it sees; when the server gives up on the lock the key is released. The receipt
     reads "processing, then 404" as "not sent" (pay/success.tsx), so no payment may be left behind."""
-    from concurrent.futures import ThreadPoolExecutor
-
     uid, h = new_user(client)
     monkeypatch.setattr(payments, "LOCK_WAIT_SECONDS", 1.5)
     run(db.payment_locks.insert_one({"user_id": uid, "token": "other", "expires_at": datetime.utcnow() + timedelta(seconds=30)}))
@@ -378,7 +398,10 @@ def test_key_seen_as_processing_then_gone_means_nothing_was_sent(client, monkeyp
     assert seen[-1].status_code == 200 and seen[-1].json() == {"status": "processing"}
     assert refused.status_code == 409 and refused.json()["detail"] == payments.LOCK_BUSY
     gone = client.get(f"/api/upi/idempotency/{key}", headers=h)
-    assert gone.status_code == 404 and gone.json()["detail"] == "No payment was received with this key"
+    # Pinned word for word: the receipt takes a 404 for "not sent" only if it carries these words, so
+    # that a 404 from a proxy in front of the API is never read that way (isNoPaymentForKey in api.ts).
+    assert gone.status_code == 404 and gone.json()["detail"] == payments.NO_PAYMENT_FOR_KEY == "No payment was received with this key"
+    assert "No payment was received" in payments.NO_PAYMENT_FOR_KEY
     assert run(db.upi_transactions.count_documents({"user_id": uid})) == 0
     # The same holds for a request that is refused once it has the lock: the key is gone, nothing is pending.
     run(db.payment_locks.delete_many({"user_id": uid}))
@@ -401,6 +424,326 @@ def test_unexpected_error_does_not_strand_the_idempotency_key(client, monkeypatc
     monkeypatch.undo()
     retry = pay(client, uid, h, 140, key=key)
     assert retry.status_code == 200 and retry.json()["status"] == "pending" and retry.json()["replayed"] is True
+
+
+DECLINED = "The payee's bank declined this payment"
+
+
+def settled_first(monkeypatch, then, became="success"):
+    """Make the bank's webhook settle a payment (as paid, unless `became` says failed) before the rail
+    call returns, which then does `then`: answers with that status, or raises if it is an exception."""
+    async def pay_and_be_overtaken(txn):
+        await payments.settle(txn["id"], became, DECLINED if became == "failed" else "", source="webhook")
+        if isinstance(then, Exception):
+            raise then
+        return {"status": then, "rail_ref": "424242424242", "reason": DECLINED if then == "failed" else ""}
+
+    monkeypatch.setattr(payments.rail, "pay", pay_and_be_overtaken)
+
+
+@pytest.mark.parametrize("rail_says", [
+    "success", "failed",
+    # The rail's own call has no final answer, but the bank's webhook has already given one.
+    "pending", pytest.param(payments.RailTimeout("No response from PSP"), id="timeout"),
+])
+def test_payment_settled_by_a_webhook_first_is_answered_with_what_it_became(client, monkeypatch, rail_says):
+    """The request finds the payment already final when it comes to settle it. It must report that
+    state, not crash after the money moved, and not pay the coins a second time."""
+    uid, h = new_user(client)
+    settled_first(monkeypatch, rail_says)
+    key = uuid.uuid4().hex
+    try:
+        res = pay(client, uid, h, 500, key=key)
+    finally:
+        payments.breaker.success()  # a timeout counts towards the breaker
+        monkeypatch.undo()
+    assert res.status_code == 200 and res.json()["status"] == "success" and res.json()["coins_earned"] == 10
+    assert res.json()["reason"] is None
+    txn_id = res.json()["transaction_id"]
+    # Paid for once: the same coins and rewards as a user whose payment nothing overtook.
+    plain_uid, plain_h = new_user(client)
+    assert pay(client, plain_uid, plain_h, 500).json()["status"] == "success"
+    assert coins_and_payment_rewards(uid) == coins_and_payment_rewards(plain_uid) and coins_and_payment_rewards(uid)[1] == 1
+    assert len(notes_titled(client, uid, h, "₹500 paid")) == 1 and notes_titled(client, uid, h, "Payment failed") == []
+    # Nobody is told to wait for a bank that has answered, and the answer is not written over.
+    assert notes_titled(client, uid, h, "Payment pending") == []
+    assert run(db.upi_transactions.find_one({"id": txn_id}))["reason"] is None
+    # The key holds a real answer: a retry and the app's follow-up check both get this payment.
+    assert run(db.idempotency.find_one({"user_id": uid, "key": key}))["response"]["status"] == "success"
+    retry = pay(client, uid, h, 500, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == txn_id and retry.json()["status"] == "success"
+    assert retry.json()["replayed"] is True
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["transaction_id"] == txn_id
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+
+
+@pytest.mark.parametrize("rail_says", ["pending", pytest.param(payments.RailTimeout("No response from PSP"), id="timeout")])
+def test_bank_decline_is_not_overwritten_when_the_rail_call_has_no_final_answer(client, monkeypatch, rail_says):
+    """A PSP can process a payment, lose its HTTP reply and still send the webhook. The webhook's
+    decline and its reason are the bank's last word: the request reports them, and must not put the
+    payment's reason back to "waiting for the bank"."""
+    uid, h = new_user(client)
+    settled_first(monkeypatch, rail_says, became="failed")
+    key = uuid.uuid4().hex
+    try:
+        res = pay(client, uid, h, 510, key=key)
+    finally:
+        payments.breaker.success()
+        monkeypatch.undo()
+    assert res.status_code == 200 and res.json()["status"] == "failed" and res.json()["reason"] == DECLINED
+    txn_id = res.json()["transaction_id"]
+    stored = run(db.upi_transactions.find_one({"id": txn_id}))
+    assert stored["status"] == "failed" and stored["reason"] == DECLINED and stored["settled_by"] == "webhook"
+    assert status_of(client, h, txn_id)["reason"] == DECLINED
+    # The key's record and its answers say the same.
+    assert run(db.idempotency.find_one({"user_id": uid, "key": key}))["response"]["status"] == "failed"
+    by_key = client.get(f"/api/upi/idempotency/{key}", headers=h).json()
+    assert by_key["status"] == "failed" and by_key["reason"] == DECLINED and by_key["transaction_id"] == txn_id
+    assert len(notes_titled(client, uid, h, "Payment failed")) == 1 and notes_titled(client, uid, h, "Payment pending") == []
+    assert coins_and_payment_rewards(uid) == (0, 0)
+
+
+def test_payment_still_pending_after_a_timeout_says_it_is_waiting(client):
+    """The other side of the same check: nothing settled it, so it is pending and says why."""
+    uid, h = new_user(client)
+    key = uuid.uuid4().hex
+    try:
+        res = pay(client, uid, h, 520, to="timeout@coinquest", key=key)
+    finally:
+        payments.breaker.success()
+    assert res.status_code == 202 and res.json()["status"] == "pending" and res.json()["reason"] == payments.WAITING
+    assert run(db.upi_transactions.find_one({"id": res.json()["transaction_id"]}))["reason"] == payments.WAITING
+    waiting = pay(client, uid, h, 525, to="pending@coinquest")
+    assert waiting.status_code == 202 and waiting.json()["reason"] == payments.WAITING and waiting.json()["rail_ref"]
+    assert run(db.upi_transactions.find_one({"id": waiting.json()["transaction_id"]}))["reason"] == payments.WAITING
+    assert len(notes_titled(client, uid, h, "Payment pending")) == 1
+
+
+def test_outage_answer_is_not_given_for_a_payment_that_settled(client, monkeypatch):
+    """The outage answer ("you haven't been charged") is only given when the payment could be failed.
+    If something settled it first, the rail did have it: the caller gets that state, and the key is
+    not released but keeps answering with it."""
+    uid, h = new_user(client)
+    settled_first(monkeypatch, payments.RailUnavailable("PSP unavailable"))
+    key = uuid.uuid4().hex
+    try:
+        res = pay(client, uid, h, 550, key=key)
+    finally:
+        payments.breaker.success()
+        monkeypatch.undo()
+    assert res.status_code == 200 and res.json()["status"] == "success" and res.json()["coins_earned"] == 11
+    txn_id = res.json()["transaction_id"]
+    assert run(db.upi_transactions.find_one({"id": txn_id}))["status"] == "success"
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["transaction_id"] == txn_id
+    retry = pay(client, uid, h, 550, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == txn_id and retry.json()["replayed"] is True
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+    assert coins_and_payment_rewards(uid)[1] == 1
+
+
+def test_outage_fails_the_payment_and_frees_the_key_for_a_retry(client):
+    uid, h = new_user(client)
+    key = uuid.uuid4().hex
+    try:
+        down = pay(client, uid, h, 560, to="outage@coinquest", key=key)
+    finally:
+        payments.breaker.success()
+    # The app tells this 503 from a proxy's by these words (pay/amount.tsx) and only then says nothing was sent.
+    assert down.status_code == 503 and down.json()["detail"] == payments.UNAVAILABLE
+    assert "You haven't been charged" in payments.UNAVAILABLE
+    # A failed payment is all that is left, so the key is free: the app keeps it and the user tries again.
+    assert [t["status"] for t in run(db.upi_transactions.find({"user_id": uid}).to_list(10))] == ["failed"]
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).status_code == 404
+    again = pay(client, uid, h, 560, key=key)
+    assert again.status_code == 200 and again.json()["status"] == "success" and "replayed" not in again.json()
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["transaction_id"] == again.json()["transaction_id"]
+
+
+def failing_attach(monkeypatch):
+    async def attach(*args, **kwargs):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(payments, "idempotency_attach", attach)
+
+
+def test_key_is_never_released_while_its_payment_is_stored(client, monkeypatch):
+    """The server dies between storing the payment and noting it on the key. The payment is pending and
+    reconciliation will settle it, so the key must answer with it: a 404 here reads as "not sent" in the
+    app (pay/success.tsx), and a retry would pay a second time."""
+    uid, h = new_user(client)
+    failing_attach(monkeypatch)
+    key = uuid.uuid4().hex
+    with pytest.raises(RuntimeError):
+        pay(client, uid, h, 570, key=key)
+    monkeypatch.undo()
+    stored = run(db.upi_transactions.find({"user_id": uid}).to_list(10))
+    assert len(stored) == 1 and stored[0]["status"] == "pending"
+    answer = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    assert answer.status_code == 200 and answer.json()["status"] == "pending" and answer.json()["transaction_id"] == stored[0]["id"]
+    retry = pay(client, uid, h, 570, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == stored[0]["id"] and retry.json()["replayed"] is True
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+
+
+def test_key_of_a_held_payment_that_was_never_attached_follows_the_decision(client, monkeypatch):
+    uid, h = new_user(client, kyc=True)
+    for i in range(2):
+        assert pay(client, uid, step_up(client, h), 9500 + i, to=f"p{i}@okaxis").json()["status"] == "success"
+    failing_attach(monkeypatch)
+    key = uuid.uuid4().hex
+    with pytest.raises(RuntimeError):
+        pay(client, uid, step_up(client, h), 9600, to="p9@okaxis", key=key)
+    monkeypatch.undo()
+    held = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    assert held.status_code == 200 and held.json()["status"] == "on_hold"
+    # Once staff release it, the key must not go on answering "on hold, no money has moved".
+    alert_id = run(db.aml_alerts.find_one({"txn_id": held.json()["transaction_id"]}))["id"]
+    assert decide(client, alert_id, "release").status_code == 200
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["status"] == "success"
+
+
+def test_refusal_after_the_payment_was_stored_does_not_release_its_key(client, monkeypatch):
+    """Whatever ends the request, a key is only let go when no payment is pending, on hold or paid for it."""
+    from fastapi import HTTPException
+    from app.services import audit
+
+    real = audit.record
+
+    async def record(action, *args, **kwargs):
+        if action == "payment_initiated":
+            raise HTTPException(status_code=503, detail="Audit log is busy")
+        return await real(action, *args, **kwargs)
+
+    uid, h = new_user(client)
+    monkeypatch.setattr(audit, "record", record)
+    key = uuid.uuid4().hex
+    assert pay(client, uid, h, 580, key=key).status_code == 503
+    monkeypatch.undo()
+    stored = run(db.upi_transactions.find_one({"user_id": uid}))
+    assert stored["status"] == "pending"
+    answer = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    assert answer.status_code == 200 and answer.json()["transaction_id"] == stored["id"]
+    assert pay(client, uid, h, 580, key=key).json()["transaction_id"] == stored["id"]
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+
+
+def test_payment_still_answers_for_its_key_when_the_key_record_is_gone(client):
+    """Key records expire after 24 hours. A payment that is pending, on hold or paid goes on answering for
+    its key, so "no payment with this key" never has to be taken on the record's word alone."""
+    uid, h = new_user(client)
+    paid, declined = uuid.uuid4().hex, uuid.uuid4().hex
+    txn_id = pay(client, uid, h, 590, key=paid).json()["transaction_id"]
+    assert pay(client, uid, h, 595, to="fail@coinquest", key=declined).json()["status"] == "failed"
+    run(db.idempotency.delete_many({"user_id": uid}))
+    answer = client.get(f"/api/upi/idempotency/{paid}", headers=h)
+    assert answer.status_code == 200 and answer.json()["transaction_id"] == txn_id and answer.json()["status"] == "success"
+    # Nothing is pending or paid for the other key, and somebody else's key is nobody's business.
+    assert client.get(f"/api/upi/idempotency/{declined}", headers=h).status_code == 404
+    _, other = new_user(client)
+    assert client.get(f"/api/upi/idempotency/{paid}", headers=other).status_code == 404
+    # The key is the app's own bookkeeping; payment answers don't carry it.
+    assert "idempotency_key" not in answer.json() and "idempotency_key" not in client.get(f"/api/upi/transactions/{txn_id}", headers=h).json()
+
+
+def test_key_finished_without_an_answer_cannot_crash_a_retry(client):
+    """Older versions could finish a key with no response when a webhook settled the payment first.
+    Such a key answers with the payment as it stands; if that can't be found either, the only true
+    answer is that we don't know yet, never an error."""
+    uid, h = new_user(client)
+    key = uuid.uuid4().hex
+    txn_id = pay(client, uid, h, 600, key=key).json()["transaction_id"]
+    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$set": {"response": None}}))
+    retry = pay(client, uid, h, 600, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == txn_id and retry.json()["status"] == "success"
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["transaction_id"] == txn_id
+    # As those versions left it: no response, and nothing that leads to the payment.
+    run(db.idempotency.update_one({"user_id": uid, "key": key}, {"$unset": {"response": "", "txn_id": ""}}))
+    run(db.upi_transactions.update_one({"id": txn_id}, {"$unset": {"idempotency_key": ""}}))
+    retry = pay(client, uid, h, 600, key=key)
+    assert retry.status_code == 409 and retry.json()["detail"] == payments.IN_PROGRESS
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json() == {"status": "processing"}
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+
+
+def test_payment_is_answered_when_its_key_record_could_not_be_finished(client, monkeypatch):
+    """The last write of a payment request, the copy of its answer on the key's record, fails. The
+    payment is final by then: the request must still answer with it, not with a 500, and the key must
+    not go on saying "still being processed" for a payment that is paid."""
+    async def finish(*args, **kwargs):
+        raise RuntimeError("database went away")
+
+    uid, h = new_user(client)
+    monkeypatch.setattr(payments, "idempotency_finish", finish)
+    key = uuid.uuid4().hex
+    res = pay(client, uid, h, 610, key=key)
+    monkeypatch.undo()
+    assert res.status_code == 200 and res.json()["status"] == "success" and res.json()["coins_earned"] == 12
+    txn_id = res.json()["transaction_id"]
+    # The record is as the failed write left it; the payment answers for it.
+    row = run(db.idempotency.find_one({"user_id": uid, "key": key}))
+    assert row["state"] == "processing" and not row.get("response")
+    by_key = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    assert by_key.status_code == 200 and by_key.json()["status"] == "success" and by_key.json()["transaction_id"] == txn_id
+    retry = pay(client, uid, h, 610, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == txn_id and retry.json()["status"] == "success"
+    assert retry.json()["replayed"] is True
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+    assert coins_and_payment_rewards(uid)[1] == 1 and len(notes_titled(client, uid, h, "₹610 paid")) == 1
+
+
+def left_processing(uid, key, attached=True):
+    """Put a key's record back to how a worker killed mid-request leaves it: reserved, never finished.
+    `attached=False`: killed before it could note the payment on the record, too."""
+    change = {"$set": {"state": "processing"}, "$unset": {"response": "", **({} if attached else {"txn_id": ""})}}
+    assert run(db.idempotency.update_one({"user_id": uid, "key": key}, change)).modified_count == 1
+
+
+@pytest.mark.parametrize("attached", [True, False])
+@pytest.mark.parametrize("to, status", [("rahul@paytm", "success"), ("fail@coinquest", "failed"), ("timeout@coinquest", "pending")])
+def test_key_left_processing_does_not_hide_the_payment_stored_for_it(client, to, status, attached):
+    """A worker killed mid-request (a deploy restart, which the proxy reports as a 502) leaves the key
+    "processing" for 24 hours. The app asks by key after such an error: it must get the payment and
+    its id, not "processing" until it gives up on a bank that answered long ago."""
+    uid, h = new_user(client)
+    key = uuid.uuid4().hex
+    try:
+        txn_id = pay(client, uid, h, 620, to=to, key=key).json()["transaction_id"]
+    finally:
+        payments.breaker.success()
+    left_processing(uid, key, attached)
+    by_key = client.get(f"/api/upi/idempotency/{key}", headers=h)
+    if status == "failed" and not attached:
+        # Nothing leads from the record to a failed payment: one with this key may belong to an earlier
+        # try (payment_for_key). "Don't know yet" is then the answer, never "not sent" or an error.
+        assert by_key.status_code == 200 and by_key.json() == {"status": "processing"}
+        assert pay(client, uid, h, 620, to=to, key=key).json()["detail"] == payments.IN_PROGRESS
+        assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+        return
+    assert by_key.status_code == 200 and by_key.json()["status"] == status and by_key.json()["transaction_id"] == txn_id
+    assert by_key.json()["reward"] == {} and "idempotency_key" not in by_key.json()
+    retry = pay(client, uid, h, 620, to=to, key=key)
+    assert retry.status_code == 200 and retry.json()["transaction_id"] == txn_id and retry.json()["status"] == status
+    assert retry.json()["replayed"] is True
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 1
+    if status == "pending":
+        # With the id the app follows the payment itself, which is reconciled on read; the key then
+        # answers with what it became, not with what it was when the worker died.
+        run(db.upi_transactions.update_one({"id": txn_id}, {"$set": {"timestamp": datetime.utcnow() - timedelta(minutes=5)}}))
+        assert status_of(client, h, txn_id)["status"] == "success"
+        settled = client.get(f"/api/upi/idempotency/{key}", headers=h).json()
+        assert settled["status"] == "success" and settled["coins_earned"] == 12
+        assert coins_and_payment_rewards(uid)[1] == 1
+
+
+def test_key_left_processing_follows_a_held_payment_through_its_decision(client):
+    key = uuid.uuid4().hex
+    uid, h, txn_id, alert_id = held_payment(client, key=key)
+    left_processing(uid, key)
+    held = client.get(f"/api/upi/idempotency/{key}", headers=h).json()
+    assert held["status"] == "on_hold" and held["transaction_id"] == txn_id
+    assert decide(client, alert_id, "release").status_code == 200
+    assert client.get(f"/api/upi/idempotency/{key}", headers=h).json()["status"] == "success"
+    assert run(db.upi_transactions.count_documents({"user_id": uid})) == 3
 
 
 # ---------------------------------------------------------------- compliance decisions on alerts
@@ -510,8 +853,6 @@ def test_rejected_held_payment_fails_frees_the_limit_and_tells_the_user(client):
 
 
 def test_only_one_of_two_reviewers_can_decide_a_held_payment(client):
-    from concurrent.futures import ThreadPoolExecutor
-
     uid, h, txn_id, alert_id = held_payment(client)
     with ThreadPoolExecutor(max_workers=4) as pool:
         codes = sorted(r.status_code for r in pool.map(lambda _: decide(client, alert_id, "release"), range(4)))
@@ -702,6 +1043,32 @@ def test_release_that_breaks_after_the_bank_was_called_is_still_a_release(client
     assert status_of(client, h, txn_id)["status"] == "success"
     assert len(notes_titled(client, uid, h, "₹9,600 paid")) == 1
     assert run(db.game_events.count_documents({"user_id": uid, "action": "payment_sent"})) == 3
+
+
+@pytest.mark.parametrize("rail_says", ["pending", pytest.param(payments.RailTimeout("No response from PSP"), id="timeout")])
+def test_release_overtaken_by_the_bank_reports_what_the_bank_decided(client, monkeypatch, rail_says):
+    """The released payment goes down the same road (payments.dispatch): if the bank's webhook settles
+    it before the rail call comes back without a final answer, the user's notice and the key's answer
+    are the bank's decision, not "sent to your bank, which hasn't confirmed it yet"."""
+    key = uuid.uuid4().hex
+    uid, h, txn_id, alert_id = held_payment(client, key=key)
+    before = coins_and_payment_rewards(uid)
+    settled_first(monkeypatch, rail_says, became="failed")
+    try:
+        res = decide(client, alert_id, "release")
+    finally:
+        payments.breaker.success()
+        monkeypatch.undo()
+    assert res.status_code == 200 and res.json()["payment"]["status"] == "failed" and res.json()["payment"]["reason"] == DECLINED
+    assert res.json()["alert"]["status"] == "closed"
+    txn = run(db.upi_transactions.find_one({"id": txn_id}))
+    assert txn["status"] == "failed" and txn["reason"] == DECLINED
+    told = notes_titled(client, uid, h, "Security check complete")
+    assert len(told) == 1 and f"didn't go through: {DECLINED}." in told[0]["body"] and "hasn't confirmed it yet" not in told[0]["body"]
+    assert notes_titled(client, uid, h, "Payment pending") == []
+    by_key = client.get(f"/api/upi/idempotency/{key}", headers=h).json()
+    assert by_key["status"] == "failed" and by_key["reason"] == DECLINED
+    assert coins_and_payment_rewards(uid) == before
 
 
 def test_release_stands_when_its_own_notice_cannot_be_sent(client, monkeypatch):

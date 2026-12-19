@@ -319,6 +319,9 @@ export const getBills = async (userId: string) => {
 
 export const payBill = async (userId: string, billId: string) => {
   const response = await api.post('/bills/pay', { user_id: userId, bill_id: billId });
+  // A 200 that isn't our API's answer (a captive portal's page, say) reports nothing. Thrown without a
+  // `response`, so the screen treats it as an unknown outcome and asks the server, not as "paid".
+  if (!response.data || typeof response.data !== 'object' || !response.data.transaction_id) throw new Error('No readable answer about the bill');
   return response.data;
 };
 
@@ -393,6 +396,17 @@ export const getRecentPayees = async (userId: string) => {
 
 export type PaymentOptions = { idempotencyKey: string; stepUpToken?: string; confirmDuplicate?: boolean };
 
+// Every answer about a payment from our API carries one of these states. A captive portal or a proxy
+// can answer 200 with a page of its own; that says nothing about the payment, and a receipt built
+// from it would show a result nobody reported.
+const PAYMENT_STATES = ['success', 'pending', 'failed', 'on_hold'];
+const paymentAnswer = (data: any, also: string[] = []) => {
+  if (data && typeof data === 'object' && [...PAYMENT_STATES, ...also].includes(data.status)) return data;
+  // Thrown without a `response`, so callers treat it like a dropped connection: the outcome is
+  // unknown, not refused.
+  throw new Error('No readable answer about the payment');
+};
+
 /** Send money. The same idempotencyKey is reused for retries so a payment can never go through twice. */
 export const sendMoneyUPI = async (userId: string, recipientUpi: string, amount: number, note: string, sourceAccount: string, opts: PaymentOptions) => {
   const headers: Record<string, string> = { 'Idempotency-Key': opts.idempotencyKey };
@@ -402,12 +416,23 @@ export const sendMoneyUPI = async (userId: string, recipientUpi: string, amount:
     { user_id: userId, recipient_upi: recipientUpi, amount, note, source_account: sourceAccount, confirm_duplicate: !!opts.confirmDuplicate },
     { headers },
   );
-  return response.data;
+  return paymentAnswer(response.data);
 };
 
-/** After a timeout: did the server receive this payment? */
-export const paymentByKey = async (key: string) => (await api.get(`/upi/idempotency/${key}`)).data;
-export const getPaymentStatus = async (txnId: string) => (await api.get(`/upi/transactions/${txnId}`)).data;
+// The API's own 404 for a key (NO_PAYMENT_FOR_KEY in backend/app/services/payments.py, pinned by its
+// tests): nothing is pending, on hold or paid for it.
+const NO_PAYMENT_FOR_KEY = 'No payment was received';
+/** Is this the API itself saying it has no payment for the key? A 404 from anything else on the way (a
+ * load balancer mid-rollout, a CDN, a captive portal) says nothing about the payment. */
+export const isNoPaymentForKey = (error: any) => {
+  const detail = error?.response?.data?.detail;
+  return error?.response?.status === 404 && typeof detail === 'string' && detail.includes(NO_PAYMENT_FOR_KEY);
+};
+
+/** When a payment got no clear answer: does the server have it? `processing` while its request has not
+ * stored a payment yet; after that the payment itself, with its id. */
+export const paymentByKey = async (key: string) => paymentAnswer((await api.get(`/upi/idempotency/${key}`)).data, ['processing']);
+export const getPaymentStatus = async (txnId: string) => paymentAnswer((await api.get(`/upi/transactions/${txnId}`)).data);
 
 export const requestMoneyUPI = async (userId: string, fromUpi: string, amount: number, note: string) => {
   const response = await api.post('/upi/request-money', { user_id: userId, from_upi: fromUpi, amount, note });
@@ -467,6 +492,26 @@ export const errorMessage = (error: any, fallback = 'Something went wrong') => {
   if (error?.message === 'Network Error') return "Can't reach CoinQuest right now. Check your connection.";
   if (error?.code === 'ECONNABORTED') return 'The request timed out.';
   return fallback;
+};
+
+/**
+ * Did the server turn this request away, so that nothing was done? Only then may a money screen say
+ * "not sent" or "you haven't been charged".
+ * - 4xx: stopped before anything was recorded (bad details, limits, a duplicate, sign-in, too many
+ *   requests), by our API or by a proxy that did not pass the request on.
+ * - 503 in the API's own words: `own503` is a phrase from the `detail` of the 503 this endpoint sends
+ *   itself. A 503 from a proxy in front of the API has no `detail` of ours and says nothing about
+ *   what the server did.
+ * Anything else (no answer, 500, 502, 504, a proxy's 503, an answer that can't be read) may come after
+ * the server acted, so the outcome is unknown until the server is asked.
+ */
+export const wasRefused = (error: any, own503: string) => {
+  const status = error?.response?.status;
+  if (typeof status !== 'number') return false;
+  // 408 is left out: some proxies answer it when the server behind them was slow, not the phone.
+  if (status >= 400 && status < 500) return status !== 408;
+  const detail = error.response.data?.detail;
+  return status === 503 && typeof detail === 'string' && detail.includes(own503);
 };
 
 export default api;

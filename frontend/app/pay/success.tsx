@@ -4,7 +4,7 @@ import { useRouter } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { getReceipt, Receipt } from '../../src/services/receipt';
-import { getPaymentStatus, paymentByKey } from '../../src/services/api';
+import { getPaymentStatus, isNoPaymentForKey, paymentByKey } from '../../src/services/api';
 import { useOnReturn } from '../../src/game/useData';
 import { VoxelCoin } from '../../src/ui/three/Voxel';
 import { Amount, Button, Divider, Label, NATIVE, Small, useStatusBar } from '../../src/ui/kit';
@@ -23,16 +23,19 @@ const STATE = {
 
 const EXPLAIN: Record<string, string> = {
   pending: "Your bank hasn't confirmed yet. Most payments complete within a minute. We'll notify you either way; please don't pay again.",
-  unknown: "The connection dropped before CoinQuest replied, so we're checking whether this payment went through. Please don't pay again until we know.",
+  unknown: "We didn't get a clear answer about this payment, so we're checking whether it went through. Please don't pay again until we know.",
   on_hold: 'Held for a routine security check. No money has moved. We will update you within 24 hours.',
   failed: "If your bank shows a debit, it reverses it automatically by the next working day. See the Refund Policy if it doesn’t.",
 };
 const STILL_PENDING = "Your bank still hasn't confirmed. In rare cases this takes a few hours. We'll notify you when it settles, and Activity shows the latest status. Please don't pay again.";
 const STILL_UNKNOWN = "We still can't confirm this payment. Check Activity before you pay again, so you don't pay twice.";
-const NEVER_RECEIVED = 'This payment never reached CoinQuest, so no money left your account';
-// The server had the payment's key and then let go of it. It only does that for a request it refused or
-// that failed with nothing sent (idempotency_abort in backend/app/services/payments.py): for example
-// another payment of theirs was in progress. So there is no payment to wait for.
+// The server says, in its own words, that it has no payment for this key (`isNoPaymentForKey`; a 404 from
+// a proxy is not that). It answers so only when none is pending, on hold or paid: it never lets go of a
+// key that has such a payment, and the payment answers for its key even once the key's own record is
+// gone (idempotency_abort in backend/app/services/payments.py and payment_by_key in
+// backend/app/routers/upi.py, pinned by the backend's tests). So this is true whether the request
+// never arrived or was taken and then refused, e.g. because another payment of theirs was in progress.
+// The app can't tell those two apart, so the wording doesn't either.
 const NOT_SENT = 'This payment was not sent, so no money left your account. You can try again';
 
 // The server reconciles payments stuck in pending after 2 minutes (RECONCILE_AFTER), so poll past that,
@@ -93,8 +96,9 @@ export default function PaymentSuccess() {
     if (!watch || (watch.status !== 'pending' && watch.status !== 'unknown') || (!watch.txnId && !watch.key)) return;
     const key = watch.key;
     let txnId = watch.txnId;
-    // Has the server had this payment's key? A receipt that starts as pending was told so by the server
-    // (it answered "processing" for the key); one that starts as unknown learns it from an answer below.
+    // Has the app seen this payment's key on the server? A receipt that starts as pending was told so by
+    // the server (it answered "processing" for the key); one that starts as unknown learns it from an
+    // answer below. False only means the app hasn't seen it, not that the server never had it.
     let received = watch.status === 'pending';
     let notFound = false;
     let cancelled = false;
@@ -103,8 +107,8 @@ export default function PaymentSuccess() {
     const started = Date.now();
     const tick = async () => {
       try {
-        // No transaction id yet (the server was still processing, or we don't know if it got the
-        // payment): find it by the idempotency key.
+        // No transaction id yet (the server had not stored the payment, or we don't know if it got the
+        // request): find it by the idempotency key.
         const latest = txnId ? await getPaymentStatus(txnId) : await paymentByKey(key!);
         if (cancelled) return;
         received = true;
@@ -124,22 +128,29 @@ export default function PaymentSuccess() {
           return;
         }
       } catch (e: any) {
-        // offline, server busy, or the payment hasn't reached the server (yet): try again on the next tick
+        // offline, server busy, an answer that can't be read, or the payment hasn't reached the server
+        // (yet): try again on the next tick
         if (cancelled) return;
-        notFound = !txnId && e?.response?.status === 404;
+        // Only the API's own "no payment for this key" counts. Any other 404 (something in front of the
+        // API answered) tells us nothing, like any other unreadable answer: keep asking.
+        notFound = !txnId && isNoPaymentForKey(e);
         if (notFound && received) {
           // The key was there and is gone: the request was refused or failed after the server took it,
-          // e.g. it gave up waiting behind another payment. Waiting on would end in "still pending,
-          // don't pay again" for a payment that doesn't exist, so say now that it wasn't sent.
+          // e.g. it gave up waiting behind another payment, and no payment is pending or paid for it
+          // (see NOT_SENT). Waiting on would end in "still pending, don't pay again" for a payment
+          // that doesn't exist, so say now that it wasn't sent.
           cancelled = true;
           setR((cur) => cur && (cur.status === 'pending' ? { ...cur, status: 'failed', reason: NOT_SENT } : cur));
           return;
         }
       }
       if (Date.now() - started >= POLL_FOR_MS) {
-        // Minutes later the server still has no record of the key (it never had one, or the branch above
-        // would have ended this): the request never arrived.
-        if (notFound) setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NEVER_RECEIVED } : cur));
+        // Minutes later the server's latest answer is still that it has no payment for the key. The app
+        // never saw the key there, which doesn't tell it whether the request never arrived or the server
+        // took it and let go of it before our first answer. Either way no payment is pending or paid for
+        // it (see NOT_SENT), and a request this old can't still be on its way. If the latest answer was
+        // anything else (unreachable, unreadable, a 404 that isn't the API's), nothing is claimed.
+        if (notFound) setR((cur) => cur && (cur.status === 'unknown' ? { ...cur, status: 'failed', reason: NOT_SENT } : cur));
         else setStillPending(true);
         return;
       }
