@@ -59,6 +59,12 @@ def webhook(client, event, ts=None, secret=SECRET):
     return client.post("/api/webhooks/upi", content=raw, headers={"X-Timestamp": ts, "X-Signature": sig, "Content-Type": "application/json"})
 
 
+def receive(client, uid, amount, sender="priya@okaxis"):
+    """Money arriving in the user's account, as the provider's webhook reports it."""
+    event = {"event_id": uuid.uuid4().hex, "type": "payment.received", "user_id": uid, "amount": amount, "from": sender, "rail_ref": f"in-{uuid.uuid4().hex[:10]}"}
+    assert webhook(client, event).json() == {"received": True}
+
+
 # ---------------------------------------------------------------- idempotency & duplicates
 
 def test_same_idempotency_key_returns_the_same_payment(client):
@@ -106,6 +112,20 @@ def test_unverified_users_have_small_limits_until_kyc(client):
     assert pay(client, uid, step_up(client, h), 6000).status_code == 200
 
 
+def test_money_received_does_not_use_up_sending_limits(client):
+    uid, h = new_user(client)
+    receive(client, uid, 9900)  # nearly the whole ₹10,000 daily limit, but coming in
+    assert pay(client, uid, h, 500).status_code == 200
+    # The KYC screen shows the same numbers the limit check uses: money sent only.
+    assert client.get(f"/api/kyc/status/{uid}", headers=h).json()["used"] == {"today": 500, "this_month": 500}
+    assert pay(client, uid, step_up(client, h), 4800).status_code == 200
+    assert pay(client, uid, step_up(client, h), 4700).status_code == 200
+    receive(client, uid, 3000)
+    assert client.get(f"/api/kyc/status/{uid}", headers=h).json()["used"] == {"today": 10000, "this_month": 10000}
+    # What the user sent still counts in full.
+    over = pay(client, uid, h, 100)
+    assert over.status_code == 403 and "daily limit" in over.json()["detail"]
+
 @pytest.mark.parametrize(
     "body,code,msg",
     [
@@ -143,6 +163,38 @@ def test_structuring_pattern_is_held_for_review(client):
     assert any(a["user_id"] == uid and a["rules"][0]["rule"] == "structuring" for a in alerts)
     notes = client.get(f"/api/notifications/{uid}", headers=h).json()["items"]
     assert any(n["title"] == "Payment held for review" for n in notes)
+
+
+def test_money_received_just_under_10k_is_not_structuring(client):
+    uid, h = new_user(client, kyc=True)
+    for i in range(3):
+        receive(client, uid, 9500 + i)
+    # Three such payments came in; the user has sent none, so the first two they send are fine.
+    for i in range(2):
+        res = pay(client, uid, step_up(client, h), 9600 + i, to=f"q{i}@okaxis")
+        assert res.status_code == 200 and res.json()["status"] == "success"
+    assert run(db.aml_alerts.count_documents({"user_id": uid})) == 0
+    # The rule still fires on the third one the user sends.
+    held = pay(client, uid, step_up(client, h), 9700, to="q9@okaxis")
+    assert held.status_code == 202 and held.json()["status"] == "on_hold"
+    alert = run(db.aml_alerts.find_one({"user_id": uid}))
+    assert alert["rules"][0]["rule"] == "structuring" and alert["rules"][0]["why"].startswith("3 payments")
+
+
+def test_money_received_does_not_count_towards_velocity(client):
+    uid, h = new_user(client)
+    for i in range(6):
+        receive(client, uid, 200 + i)
+    # Six payments came in within minutes; five sent on top of them is still under the rule.
+    for i in range(5):
+        assert pay(client, uid, h, 100 + i, to=f"v{i}@okaxis").json()["status"] == "success"
+    assert run(db.aml_alerts.count_documents({"user_id": uid})) == 0
+    # The sixth payment the user sends in ten minutes is flagged, and still goes through.
+    sixth = pay(client, uid, h, 110, to="v9@okaxis").json()
+    assert sixth["status"] == "success"
+    alert = run(db.aml_alerts.find_one({"user_id": uid}))
+    assert alert["txn_id"] == sixth["transaction_id"] and alert["outcome"] == "review"
+    assert alert["rules"] == [{"rule": "velocity", "severity": "review", "why": "6 payments in 10 minutes"}]
 
 
 def test_large_first_payment_to_new_payee_is_flagged_but_allowed(client):

@@ -26,8 +26,11 @@ async def evaluate(user: dict, amount: float, recipient: str) -> Dict:
     now = datetime.utcnow()
     uid = user["id"]
     hits: List[Dict[str, str]] = []
+    # These rules look at what the user sends. Money received sits in the same collection as
+    # "upi_receive" and must never count as the user's own payments.
+    sent = {"user_id": uid, "type": "upi_send"}
 
-    recent = await db.upi_transactions.count_documents({"user_id": uid, "timestamp": {"$gte": now - VELOCITY_WINDOW}})
+    recent = await db.upi_transactions.count_documents({**sent, "timestamp": {"$gte": now - VELOCITY_WINDOW}})
     if recent + 1 >= VELOCITY_COUNT:
         hits.append({"rule": "velocity", "severity": "review", "why": f"{recent + 1} payments in 10 minutes"})
 
@@ -37,13 +40,13 @@ async def evaluate(user: dict, amount: float, recipient: str) -> Dict:
     lo, hi = STRUCTURING_BAND
     if lo <= amount < hi:
         near = await db.upi_transactions.count_documents({
-            "user_id": uid, "timestamp": {"$gte": now - timedelta(hours=24)}, "amount": {"$gte": lo, "$lt": hi},
+            **sent, "timestamp": {"$gte": now - timedelta(hours=24)}, "amount": {"$gte": lo, "$lt": hi},
         })
         if near + 1 >= STRUCTURING_COUNT:
             hits.append({"rule": "structuring", "severity": "hold", "why": f"{near + 1} payments just under ₹10,000 in 24 hours"})
 
     if amount >= NEW_PAYEE_LARGE:
-        paid_before = await db.upi_transactions.count_documents({"user_id": uid, "recipient": recipient, "status": "success"})
+        paid_before = await db.upi_transactions.count_documents({**sent, "recipient": recipient, "status": "success"})
         if not paid_before:
             hits.append({"rule": "new_payee_large", "severity": "review", "why": f"First payment to {recipient} is ₹{amount:,.0f}"})
 

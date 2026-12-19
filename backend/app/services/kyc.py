@@ -63,10 +63,13 @@ def tier_of(user: dict) -> str:
 
 
 async def spent_since(user_id: str, since: datetime) -> float:
-    """Money already committed (completed, pending or held) since `since`."""
+    """Money the user has sent or committed to send (completed, pending or held) since `since`."""
     total = 0.0
+    # Limits are on money going out. Incoming payments ("upi_receive") share this collection
+    # and must not use up what the user can send.
     async for t in db.upi_transactions.find({
         "user_id": user_id,
+        "type": "upi_send",
         "timestamp": {"$gte": since},
         "status": {"$in": ["success", "pending", "on_hold"]},
     }):
